@@ -120,16 +120,20 @@ class _Harness(torch.nn.Module):
         self.saved = None
 
     def forward(self, op, *args):
+        # MPExecutor returns one tensor or a tuple of tensors per rank.
         if op == "save":
             self.saved = {k: [t.clone() for t in v] for k, v in self.caches.items()}
-            return None
+            return torch.zeros(1)
         if op == "restore":
             for k, v in self.caches.items():
                 for dst, src in zip(v, self.saved[k]):
                     dst.copy_(src)
-            return None
+            return torch.zeros(1)
         if op == "caches":
-            return {k: [t.clone() for t in v] for k, v in self.caches.items()}
+            # (k0, v0, k1, v1, ...) in layer order.
+            return tuple(
+                t.clone() for i in range(NUM_LAYERS) for t in self.caches[_layer(i)]
+            )
         input_ids, positions, metadata, sampling_positions = args
         with torch.no_grad():
             return self.model(
@@ -138,6 +142,10 @@ class _Harness(torch.nn.Module):
                 attn_metadata=metadata,
                 sampling_positions=sampling_positions,
             )
+
+
+def _layer(i: int) -> str:
+    return f"layers.{i}.self_attn"
 
 
 def _groups():
@@ -295,11 +303,11 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint):
 
     # Every written KV row matches. Block 0 is the null block that pads write.
     for rank in range(WORLD_SIZE):
-        for name, (k_ref, v_ref) in ref_caches[rank].items():
-            k_mix, v_mix = mixed_caches[rank][name]
+        for i, (ref, mix) in enumerate(zip(ref_caches[rank], mixed_caches[rank])):
             torch.testing.assert_close(
-                k_mix[1:].float(), k_ref[1:].float(), atol=3e-2, rtol=3e-2
-            )
-            torch.testing.assert_close(
-                v_mix[1:].float(), v_ref[1:].float(), atol=3e-2, rtol=3e-2
+                mix[1:].float(),
+                ref[1:].float(),
+                atol=3e-2,
+                rtol=3e-2,
+                msg=lambda m, i=i, rank=rank: f"rank {rank} cache {i}: {m}",
             )
