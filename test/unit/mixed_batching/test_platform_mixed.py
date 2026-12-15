@@ -125,3 +125,18 @@ def test_unsupported_items_listed_together():
     cfg = _config({"attention_dp_size": 2}, lora_config=object())
     with pytest.raises(ValueError, match="attention data parallelism; LoRA"):
         validate(cfg, use_v2_runner=True)
+
+
+def test_mixed_batching_never_falls_back_to_v1():
+    from vllm_neuron.vllm.model_runner_v2_policy import _raise_if_v2_only
+
+    cfg = _config()
+    cfg.model_config.is_hybrid = False
+    with pytest.raises(ValueError, match="VLLM_USE_V2_MODEL_RUNNER=0"):
+        _raise_if_v2_only(cfg, None)
+    policy = SimpleNamespace(unsupported_features=["pipeline parallelism"])
+    with pytest.raises(ValueError, match="does not support pipeline"):
+        _raise_if_v2_only(cfg, policy)
+    # Flag off: the V1 fallback stays allowed.
+    cfg.additional_config["neuron_config"]["mixed_batching"] = False
+    _raise_if_v2_only(cfg, None)

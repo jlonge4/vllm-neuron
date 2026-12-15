@@ -932,6 +932,18 @@ def _raise_if_v2_only(
         ...
         ValueError: Only Neuron Model Runner V2 serves MTP speculative decoding...
     """
+    if _neuron_config_dict(vllm_config).get("mixed_batching", False):
+        if policy is None:
+            reason = "VLLM_USE_V2_MODEL_RUNNER=0 selects V1"
+        elif policy.unsupported_features:
+            reason = "V2 does not support " + ", ".join(policy.unsupported_features)
+        else:
+            reason = "V2 is not the default runner for this model"
+        raise ValueError(
+            "Only Neuron Model Runner V2 serves neuron_config.mixed_batching, "
+            f"and {reason}. Turn off mixed_batching, or use a config that V2 "
+            "serves."
+        )
     speculative_config = getattr(vllm_config, "speculative_config", None)
     method = getattr(speculative_config, "method", None)
     model_config = getattr(vllm_config, "model_config", None)
