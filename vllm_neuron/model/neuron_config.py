@@ -210,6 +210,18 @@ class NeuronConfig:
     gpt_oss_tail_hops: tuple[int, ...] = (8, 16)
     # Decode SP: all-reduce -> reduce-scatter + all-gather on token shards; Qwen3-32B MXFP8, tokens % TP == 0 only.
     enable_decode_sequence_parallel: bool = False
+    # Chunked prefill with mixed batching (Llama3 BF16, Model Runner V2 only).
+    # When on, one step can hold one prefill chunk of up to C tokens and the
+    # running decode rows. The scheduler then stops hiding the decodes behind a
+    # prefill, and the runner compiles one mixed graph per (C, B, context)
+    # bucket. Off by default: the scheduler and every compiled graph stay as
+    # they are without it.
+    mixed_batching: bool = False
+    # The chunk sizes C of the mixed graphs. Each value is a multiple of 128
+    # (the segmented attention Q tile) and of the KV block size, and the
+    # largest equals long_prefill_token_threshold. None with mixed_batching on
+    # gives [long_prefill_token_threshold].
+    mixed_chunk_buckets: list[int] | None = None
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -297,6 +309,8 @@ class NeuronConfig:
             enable_decode_sequence_parallel=config_dict.get(
                 "enable_decode_sequence_parallel", False
             ),
+            mixed_batching=config_dict.get("mixed_batching", False),
+            mixed_chunk_buckets=config_dict.get("mixed_chunk_buckets"),
         )
 
     def __post_init__(self):
@@ -348,6 +362,17 @@ class NeuronConfig:
             )
         if not self.enable_structured_outputs:
             self.max_jump_forward_tokens = 0
+        if not isinstance(self.mixed_batching, bool):
+            raise TypeError(
+                f"mixed_batching must be a boolean, got {self.mixed_batching!r}"
+            )
+        if self.mixed_chunk_buckets is not None:
+            if not self.mixed_batching:
+                raise ValueError(
+                    "mixed_chunk_buckets is set but mixed_batching is off. Set "
+                    "mixed_batching to true, or remove mixed_chunk_buckets."
+                )
+            self.mixed_chunk_buckets = list(self.mixed_chunk_buckets)
         if self.gk_variant not in GK_VARIANTS:
             raise ValueError(
                 f"gk_variant must be one of {list(GK_VARIANTS)}, got "

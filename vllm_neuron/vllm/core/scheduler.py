@@ -32,6 +32,7 @@ from vllm_neuron.utils.bucket_utils import (
     get_default_kv_segment_size_buckets,
     get_default_num_seqs_buckets,
     get_max_num_batched_tokens,
+    resolve_mixed_chunk_buckets,
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
@@ -68,6 +69,16 @@ def _kv_capacity_guidance() -> str:
         "increase gpu_memory_utilization or "
         "VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION, or reduce max_model_len."
     )
+
+
+def mixed_bucket_name(chunk_bucket: int, decode_bucket: int) -> str:
+    """Return the metric and graph name of one mixed bucket.
+
+    Example:
+        >>> mixed_bucket_name(512, 8)
+        'mixed_c512_b8'
+    """
+    return f"mixed_c{chunk_bucket}_b{decode_bucket}"
 
 
 class SchedulerState(Enum):
@@ -329,6 +340,26 @@ class NeuronScheduler(Scheduler):
         else:
             self.num_seqs_buckets = get_default_num_seqs_buckets(self.max_num_seqs)
 
+        # Mixed batching: one prefill chunk of up to C tokens shares a step with
+        # the running decodes. Off by default, and then nothing below changes.
+        self.mixed_batching: bool = cfg.mixed_batching
+        self.mixed_chunk_buckets: list[int] = (
+            resolve_mixed_chunk_buckets(
+                cfg.mixed_chunk_buckets,
+                vllm_config.scheduler_config.long_prefill_token_threshold,
+                block_size,
+            )
+            if self.mixed_batching
+            else []
+        )
+        if self.mixed_batching:
+            logger.info(
+                "Mixed batching on: chunk buckets %s; a prompt that arrives while "
+                "decodes run is prefilled in chunks of up to %d tokens next to them.",
+                self.mixed_chunk_buckets,
+                self.mixed_chunk_buckets[-1],
+            )
+
         # Pre-initialize metric labels so they appear at /metrics immediately
         for bucket_size in self.num_batched_tokens_buckets:
             bucket_name = f"prefill_s{bucket_size}"
@@ -338,6 +369,12 @@ class NeuronScheduler(Scheduler):
         for bucket_size in self.num_seqs_buckets:
             bucket_name = f"decode_b{bucket_size}"
             NUM_SEQS_PADDING.labels(model_name=self.model_name, bucket_name=bucket_name)
+        for chunk_bucket in self.mixed_chunk_buckets:
+            for bucket_size in self.num_seqs_buckets:
+                NUM_BATCHED_TOKENS_PADDING.labels(
+                    model_name=self.model_name,
+                    bucket_name=mixed_bucket_name(chunk_bucket, bucket_size),
+                )
 
         # Padding statistics
         self.total_padding_tokens: int = 0
@@ -1791,6 +1828,71 @@ class NeuronScheduler(Scheduler):
             and not kv_transfer_params.get("do_remote_decode", False)
         )
 
+    def _is_mixed_step(
+        self,
+        scheduler_output: "SchedulerOutput",
+        req_num_computed: dict[str, int],
+    ) -> bool:
+        """Report whether a step holds exactly one prefill chunk and some decodes.
+
+        Classify the rows as ``_apply_padding_and_log_stats`` does: a row is a
+        prefill while its pre-step count is below its prefill end. Mixed
+        batching admits one prefill at a time (``can_schedule``), so a step
+        with two prefill rows is not a mixed step; the separation check then
+        raises on it as before.
+
+        Args:
+            scheduler_output: The output of the base scheduler call.
+            req_num_computed: The pre-step computed count of each row.
+
+        Returns:
+            True for one prefill row and at least one decode row.
+        """
+        num_prefill = num_decode = 0
+        for req_id in scheduler_output.num_scheduled_tokens:
+            request = self.requests.get(req_id)
+            if request is None:
+                continue
+            num_computed = req_num_computed.get(req_id, request.num_computed_tokens)
+            if num_computed < self._prefill_end(request):
+                num_prefill += 1
+            else:
+                num_decode += 1
+        return num_prefill == 1 and num_decode > 0
+
+    def _mixed_chunk_padded_count(
+        self, req_id: str, num_computed: int, num_tokens: int, prefill_end: int
+    ) -> int:
+        """Return the padded width of the prefill chunk of a mixed step.
+
+        Pad the chunk to the smallest mixed chunk bucket that holds it. Check
+        the two rules that keep the segmented attention exact: the chunk
+        starts on a KV block, and a chunk that does not end the prefill ends
+        on a KV block, so the next chunk starts on one too.
+
+        Raises:
+            RuntimeError: If the chunk exceeds the largest mixed bucket, or a
+                chunk boundary falls inside a KV block.
+        """
+        largest = self.mixed_chunk_buckets[-1]
+        if num_tokens > largest:
+            raise RuntimeError(
+                f"Mixed step: prefill chunk of request {req_id} has {num_tokens} "
+                f"tokens, more than the largest mixed chunk bucket ({largest}). "
+                "Set long_prefill_token_threshold to the largest mixed bucket."
+            )
+        end = num_computed + num_tokens
+        if num_computed % self.block_size or (
+            end < prefill_end and end % self.block_size
+        ):
+            raise RuntimeError(
+                f"Mixed step: prefill chunk of request {req_id} covers tokens "
+                f"[{num_computed}, {end}), which does not start and end on a "
+                f"{self.block_size}-token KV block. The segmented attention "
+                "kernel gives wrong output for a chunk that starts inside a block."
+            )
+        return get_bucket_for_count(num_tokens, self.mixed_chunk_buckets)
+
     def _apply_padding_and_log_stats(
         self,
         scheduler_output: "SchedulerOutput",
@@ -1836,6 +1938,16 @@ class NeuronScheduler(Scheduler):
         prefill_count = 0
         decode_count = 0
         total_padding_this_batch = 0
+
+        # A mixed step pads its one prefill chunk to a mixed chunk bucket, not
+        # to a prefill bucket. Only mixed batching can produce one.
+        mixed_step = self.mixed_batching and self._is_mixed_step(
+            scheduler_output, req_num_computed
+        )
+        if mixed_step:
+            mixed_decode_bucket = get_bucket_for_count(
+                len(scheduler_output.num_scheduled_tokens) - 1, self.num_seqs_buckets
+            )
 
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
             request = self.requests.get(req_id)
@@ -1883,14 +1995,20 @@ class NeuronScheduler(Scheduler):
                     continue
 
                 prefill_count += 1
-                padded_tokens = self._calculate_padded_count(num_tokens)
+                if mixed_step:
+                    padded_tokens = self._mixed_chunk_padded_count(
+                        req_id, num_computed, num_tokens, prefill_end
+                    )
+                    bucket_name = mixed_bucket_name(padded_tokens, mixed_decode_bucket)
+                else:
+                    padded_tokens = self._calculate_padded_count(num_tokens)
+                    bucket_name = f"prefill_s{padded_tokens}"
                 padding_added = padded_tokens - num_tokens
 
                 # Store padded count separately
                 scheduler_output.num_scheduled_tokens_padded[req_id] = padded_tokens
 
                 # Observe padded token count metric
-                bucket_name = f"prefill_s{padded_tokens}"
                 NUM_BATCHED_TOKENS_PADDING.labels(
                     model_name=self.model_name,
                     bucket_name=bucket_name,
@@ -1950,8 +2068,9 @@ class NeuronScheduler(Scheduler):
                 bucket_name=bucket_name,
             ).observe(decode_count)
 
-        # Safety check: Neuron requires prefill and decode to be separate
-        if prefill_count > 0 and decode_count > 0:
+        # Safety check: Neuron requires prefill and decode to be separate,
+        # except in a mixed step (one chunk next to the decodes).
+        if prefill_count > 0 and decode_count > 0 and not mixed_step:
             raise RuntimeError(
                 f"Neuron constraint violated: Mixed prefill ({prefill_count}) "
                 f"and decode ({decode_count}) in the same batch. This indicates a bug "
@@ -2104,7 +2223,7 @@ class NeuronScheduler(Scheduler):
         )
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
-        if self.has_prefill_in_running:
+        if self.has_prefill_in_running and not self.mixed_batching:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
             running_holdback = [
                 req for req in self.running if not self._is_prefill_request(req)
@@ -2124,6 +2243,20 @@ class NeuronScheduler(Scheduler):
                 num_deferred,
                 len(self.holdback_queue),
             )
+        elif self.has_prefill_in_running:
+            # 3.1 (mixed batching) The next chunk of the running prefill shares
+            # the step with the running decodes, so hide nothing. Stop deferred
+            # waiters from adding a second prefill, as 3.1 does.
+            if cap_deferred_admission:
+                max_num_running_reqs_override = len(self.running)
+            logger.debug(
+                "Scheduling mixed step: prefill chunk next to %d running "
+                "request(s), %d in waiting, %d deferred, %d in holdback",
+                len(self.running),
+                len(self.waiting),
+                num_deferred,
+                len(self.holdback_queue),
+            )
         elif (
             can_start_prefill
             and self._skip_decode_holdback
@@ -2139,6 +2272,24 @@ class NeuronScheduler(Scheduler):
                 "%d waiting, no holdback",
                 len(self.running),
                 len(self.waiting),
+            )
+        elif can_start_prefill and self.mixed_batching:
+            # 3.2 (mixed batching) The new prefill shares the step with the
+            # running decodes, so hide nothing. Let deferred waiters take at
+            # most the one prefill slot next to the running requests.
+            if cap_deferred_admission:
+                available_slots = max(0, self.max_num_active_reqs - len(self.running))
+                max_num_running_reqs_override = len(self.running) + min(
+                    self.max_prefills_per_batch, available_slots
+                )
+            logger.debug(
+                "Scheduling mixed step: %d new request(s) next to %d running "
+                "request(s), %d deferred, %d in holdback, temporary max running=%s",
+                len(self.waiting),
+                len(self.running),
+                num_deferred,
+                len(self.holdback_queue),
+                max_num_running_reqs_override,
             )
         elif can_start_prefill:
             # 3.2 New requests waiting for prefill - hide decode requests
@@ -2241,12 +2392,24 @@ class NeuronScheduler(Scheduler):
             if hidden_count > 0:
                 self.max_num_running_reqs -= hidden_count
                 self.max_num_active_reqs -= hidden_count
+        # Mixed batching: cap the token budget of this call at C plus the running
+        # decodes. With long_prefill_token_threshold = C, each decode gets its
+        # token and the chunk gets at most C, in any queue order. With no decode
+        # running the budget stays, so a lone prompt prefills as without mixed
+        # batching. finally: the cap persists on the instance, like the caps above.
+        original_max_num_scheduled_tokens = self.max_num_scheduled_tokens
+        mixed_token_cap = self._mixed_token_cap()
+        if mixed_token_cap is not None:
+            self.max_num_scheduled_tokens = min(
+                original_max_num_scheduled_tokens, mixed_token_cap
+            )
         self._failed_kv_allocation = None
         try:
             scheduler_output = self._call_base_schedule(throttle_prefills)
         finally:
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
+            self.max_num_scheduled_tokens = original_max_num_scheduled_tokens
         self._note_prefill_refusal(running_holdback, scheduler_output)
         self._record_resumed_prefill_ends(scheduler_output)
 
@@ -2314,6 +2477,26 @@ class NeuronScheduler(Scheduler):
             )
 
         return scheduler_output
+
+    def _mixed_token_cap(self) -> int | None:
+        """Return the token budget of a mixed-batching step, or None.
+
+        The budget is the largest chunk bucket C plus one token per running
+        decode. None when mixed batching is off or no decode runs: the step
+        then keeps the configured budget.
+
+        Example:
+            >>> scheduler._mixed_token_cap()  # doctest: +SKIP
+            516
+        """
+        if not self.mixed_batching:
+            return None
+        num_decodes = sum(
+            1 for req in self.running if not self._is_prefill_request(req)
+        )
+        if num_decodes == 0:
+            return None
+        return self.mixed_chunk_buckets[-1] + num_decodes
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""

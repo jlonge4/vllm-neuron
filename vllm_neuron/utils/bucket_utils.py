@@ -737,6 +737,75 @@ def get_decode_padded_batch_size(
     return get_bucket_for_count(num_reqs, num_seqs_buckets)
 
 
+def resolve_mixed_chunk_buckets(
+    configured: Any,
+    long_prefill_token_threshold: int,
+    block_size: int,
+) -> list[int]:
+    """Validate the chunk sizes of the mixed prefill and decode graphs.
+
+    A mixed step runs one prefill chunk of ``C`` padded tokens and the running
+    decode rows in one graph. The chunk goes through the segmented attention
+    kernel, so ``C`` must be a multiple of the kernel Q tile (128). Each chunk
+    after the first starts where the previous one ended, so ``C`` must also be
+    a multiple of the KV block size: the segmented kernel gives wrong output
+    without an error when a chunk starts inside a block. The scheduler caps a
+    chunk at ``long_prefill_token_threshold``, so the largest bucket must
+    equal it.
+
+    Args:
+        configured: ``neuron_config.mixed_chunk_buckets``, or None.
+        long_prefill_token_threshold: The scheduler's per-request chunk cap.
+        block_size: The KV cache block size.
+
+    Returns:
+        The ascending chunk sizes.
+
+    Raises:
+        ValueError: If a value breaks one of the rules above.
+
+    Example:
+        >>> resolve_mixed_chunk_buckets(None, 512, 32)
+        [512]
+        >>> resolve_mixed_chunk_buckets([256, 512], 512, 32)
+        [256, 512]
+    """
+    if not long_prefill_token_threshold or long_prefill_token_threshold <= 0:
+        raise ValueError(
+            "mixed_batching needs --long-prefill-token-threshold set to the chunk "
+            "size C, for example 512."
+        )
+    buckets = [long_prefill_token_threshold] if configured is None else list(configured)
+    if not buckets or not all(isinstance(b, int) and b > 0 for b in buckets):
+        raise ValueError(
+            f"mixed_chunk_buckets must be a non-empty list of positive ints, got "
+            f"{configured!r}"
+        )
+    if buckets != sorted(set(buckets)):
+        raise ValueError(
+            f"mixed_chunk_buckets must be strictly ascending, got {buckets}"
+        )
+    for bucket in buckets:
+        if bucket % _ATTENTION_KERNEL_PMAX:
+            raise ValueError(
+                f"mixed chunk bucket {bucket} is not a multiple of "
+                f"{_ATTENTION_KERNEL_PMAX}, the segmented attention Q tile."
+            )
+        if bucket % block_size:
+            raise ValueError(
+                f"mixed chunk bucket {bucket} is not a multiple of the KV block "
+                f"size {block_size}. A chunk that starts inside a KV block gets "
+                "wrong segmented attention."
+            )
+    if buckets[-1] != long_prefill_token_threshold:
+        raise ValueError(
+            f"The largest mixed chunk bucket ({buckets[-1]}) must equal "
+            f"long_prefill_token_threshold ({long_prefill_token_threshold}), "
+            "which caps each chunk."
+        )
+    return buckets
+
+
 # =============================================================================
 # Other Utils
 # =============================================================================
