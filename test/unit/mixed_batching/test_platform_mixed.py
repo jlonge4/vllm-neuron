@@ -111,7 +111,16 @@ def test_flag_off_skips_every_check():
             True,
             "block_size",
         ),
-        ({}, {"scheduler_config__max_num_batched_tokens": 516}, True, "C \\+ max"),
+        ({}, {"scheduler_config__max_num_batched_tokens": 511}, True, "C \\(512\\)"),
+        (
+            {},
+            {
+                "scheduler_config__max_num_batched_tokens": 132,
+                "scheduler_config__long_prefill_token_threshold": 128,
+            },
+            True,
+            "max_num_seqs",
+        ),
         ({"kv_segment_size_buckets": None}, {}, True, "kv_segment_size_buckets"),
         ({"num_seqs_buckets": None}, {}, True, "num_seqs_buckets"),
     ],

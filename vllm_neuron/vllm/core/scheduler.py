@@ -8,6 +8,7 @@ bucket-aware admission control.
 """
 
 import logging
+import math
 from collections import deque
 from enum import Enum, auto
 from typing import TYPE_CHECKING
@@ -2401,17 +2402,20 @@ class NeuronScheduler(Scheduler):
             if hidden_count > 0:
                 self.max_num_running_reqs -= hidden_count
                 self.max_num_active_reqs -= hidden_count
-        # Mixed batching: cap the token budget of this call at C plus the running
-        # decodes. With long_prefill_token_threshold = C, each decode gets its
-        # token and the chunk gets at most C, in any queue order. With no decode
-        # running the budget stays, so a lone prompt prefills as without mixed
-        # batching. finally: the cap persists on the instance, like the caps above.
+        # Mixed batching: cap the token budget of this call at the chunk cap c
+        # plus the running decodes, and the per-request threshold at c. Each
+        # decode then gets its token and the chunk gets at most c, in any queue
+        # order. c is the largest chunk bucket, cut to an aligned size when the
+        # budget cannot hold it next to the decodes (_mixed_chunk_cap). With no
+        # decode running the budget stays, so a lone prompt prefills as without
+        # mixed batching. finally: both values persist, like the caps above.
         original_max_num_scheduled_tokens = self.max_num_scheduled_tokens
-        mixed_token_cap = self._mixed_token_cap()
-        if mixed_token_cap is not None:
-            self.max_num_scheduled_tokens = min(
-                original_max_num_scheduled_tokens, mixed_token_cap
-            )
+        original_threshold = self.scheduler_config.long_prefill_token_threshold
+        mixed_chunk_cap = self._mixed_chunk_cap()
+        if mixed_chunk_cap is not None:
+            chunk_cap, num_decodes = mixed_chunk_cap
+            self.max_num_scheduled_tokens = chunk_cap + num_decodes
+            self.scheduler_config.long_prefill_token_threshold = chunk_cap
         self._failed_kv_allocation = None
         try:
             scheduler_output = self._call_base_schedule(throttle_prefills)
@@ -2419,6 +2423,7 @@ class NeuronScheduler(Scheduler):
             self.max_num_running_reqs = original_max_num_running_reqs
             self.max_num_active_reqs = original_max_num_active_reqs
             self.max_num_scheduled_tokens = original_max_num_scheduled_tokens
+            self.scheduler_config.long_prefill_token_threshold = original_threshold
         self._note_prefill_refusal(running_holdback, scheduler_output)
         self._record_resumed_prefill_ends(scheduler_output)
 
@@ -2490,13 +2495,26 @@ class NeuronScheduler(Scheduler):
     def _mixed_token_cap(self) -> int | None:
         """Return the token budget of a mixed-batching step, or None.
 
-        The budget is the largest chunk bucket C plus one token per running
-        decode. None when mixed batching is off or no decode runs: the step
-        then keeps the configured budget.
+        The budget is the chunk cap plus one token per running decode (see
+        :meth:`_mixed_chunk_cap`). None when mixed batching is off or no decode
+        runs: the step then keeps the configured budget.
 
         Example:
             >>> scheduler._mixed_token_cap()  # doctest: +SKIP
             516
+        """
+        cap = self._mixed_chunk_cap()
+        return None if cap is None else cap[0] + cap[1]
+
+    def _mixed_chunk_cap(self) -> tuple[int, int] | None:
+        """Return (chunk cap, running decodes) of a mixed step, or None.
+
+        The chunk cap is the largest mixed chunk bucket C. When the configured
+        budget cannot hold C next to the decodes (for example C = 4096 with
+        max_num_batched_tokens = 4096), the cap is the budget left after the
+        decodes, rounded down to a multiple of 128 and of the KV block size.
+        Every chunk then starts on a block, as the segmented kernel needs.
+        None when mixed batching is off or no decode runs.
         """
         if not self.mixed_batching:
             return None
@@ -2505,7 +2523,12 @@ class NeuronScheduler(Scheduler):
         )
         if num_decodes == 0:
             return None
-        return self.mixed_chunk_buckets[-1] + num_decodes
+        align = math.lcm(128, self.block_size)
+        room = self.max_num_scheduled_tokens - num_decodes
+        chunk_cap = min(self.mixed_chunk_buckets[-1], room // align * align)
+        if chunk_cap <= 0:
+            return None
+        return chunk_cap, num_decodes
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""

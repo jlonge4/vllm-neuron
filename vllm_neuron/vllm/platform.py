@@ -2747,12 +2747,17 @@ class NeuronPlatform(Platform):
                 f"be a multiple of block_size={block_size}, so every chunk "
                 "starts on a block."
             )
+        # The scheduler caps a mixed chunk at C, or at the budget left after
+        # the decodes rounded down to the 128-token tile when C does not fit
+        # next to them. Both need room for one tile next to every decode.
         max_num_seqs = scheduler_config.max_num_seqs
-        if scheduler_config.max_num_batched_tokens < chunk + max_num_seqs:
+        budget = scheduler_config.max_num_batched_tokens
+        tile = math.lcm(128, block_size or 1)
+        if budget < chunk or budget < tile + max_num_seqs:
             raise ValueError(
                 "neuron_config.mixed_batching needs max_num_batched_tokens >= "
-                f"C + max_num_seqs = {chunk} + {max_num_seqs}; got "
-                f"{scheduler_config.max_num_batched_tokens}."
+                f"C ({chunk}) and >= {tile} + max_num_seqs ({max_num_seqs}); got "
+                f"{budget}."
             )
         if not neuron_config.get("kv_segment_size_buckets"):
             raise ValueError(

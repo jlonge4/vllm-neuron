@@ -473,3 +473,42 @@ def test_mixed_decode_buckets_follow_the_lnc_degree(model_dir, monkeypatch):
     monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "1")
     assert _make_scheduler(model_dir, mixed=True).mixed_decode_buckets == [1, 2, 4, 8]
     assert _make_scheduler(model_dir, mixed=False).mixed_decode_buckets == []
+
+
+@pytest.mark.parametrize(
+    "prompt_len, chunks",
+    [
+        # Size-matched buckets: a 1024 prompt is one C=1024 step, a 3500
+        # prompt one C=4096 step, next to 4 decodes.
+        (1024, [(1024, 1024)]),
+        (3500, [(3500, 4096)]),
+        # 4096 - 4 decodes leaves 4092; the cap rounds down to 3968 (a
+        # multiple of 128), so the second chunk starts on a block.
+        (4000, [(3968, 4096), (32, 1024)]),
+    ],
+)
+def test_size_matched_chunk_buckets(model_dir, scheduler_cls, prompt_len, chunks):
+    scheduler = _make_scheduler(
+        model_dir,
+        mixed=True,
+        long_prefill_token_threshold=4096,
+        neuron_config={"mixed_chunk_buckets": [1024, 4096]},
+        scheduler_cls=scheduler_cls,
+    )
+    arrivals = dict(_DECODES)
+    arrivals[_LONG_AT] = [("p9", prompt_len, 8)]
+    trace = _run(scheduler, arrivals, num_steps=_LONG_AT + 4)
+    long_steps = [
+        t for t in trace[_LONG_AT:] if any(r[0] == "p9" and r[4] for r in t[0])
+    ]
+    got = []
+    for rows, total, _, _ in long_steps:
+        (_, start, num_tokens, padded, _) = next(r for r in rows if r[0] == "p9")
+        assert start % BLOCK_SIZE == 0
+        decode = [r for r in rows if not r[4]]
+        assert sorted(r[0] for r in decode) == ["d0", "d1", "d2", "d3"]
+        assert total == num_tokens + len(decode) <= 4096
+        got.append((num_tokens, padded))
+    assert got == chunks
+    # The per-call threshold is restored after each call.
+    assert scheduler.scheduler_config.long_prefill_token_threshold == 4096
