@@ -2106,6 +2106,7 @@ class NeuronWorker(WorkerBase):
             finally:
                 if _profile_warmup:
                     self.profile(is_start=False)
+            self._warmup_mixed()
 
         # === Encoder warmup ===
         if skip_encoder_warmup:
@@ -2459,6 +2460,45 @@ class NeuronWorker(WorkerBase):
                 )
         return jobs
 
+    def _mixed_compile_targets(self) -> list[tuple[int, int, int]]:
+        """Enumerate (chunk_bucket, batch_bucket, ctx_bucket) mixed graphs.
+
+        Empty unless mixed batching is on. A mixed graph pairs each mixed
+        chunk bucket with each decode target from ``_decode_compile_targets``.
+        """
+        chunk_buckets = getattr(self.model_runner, "mixed_chunk_buckets", None)
+        if not chunk_buckets:
+            return []
+        return [
+            (c, b, s) for c in chunk_buckets for b, s in self._decode_compile_targets()
+        ]
+
+    def _build_mixed_trace_jobs(
+        self,
+        targets: list[tuple[int, int, int]],
+        *,
+        native_compile_only: bool = False,
+    ) -> list[tuple]:
+        """Build mixed-step jobs for XLA capture or native precompile.
+
+        Same device rule as ``_build_decode_trace_jobs``. Largest first.
+        """
+        if not targets:
+            return []
+        device = (
+            self.model_runner.device if native_compile_only else torch.device("meta")
+        )
+        return [
+            self._build_trace_job(
+                self.model_runner._build_mixed_synthetic_inputs(
+                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket, device=device
+                ),
+                native_compile_only=native_compile_only,
+                graph_type="decode",
+            )
+            for chunk_bucket, batch_size, ctx_bucket in sorted(targets, reverse=True)
+        ]
+
     def _unwrap_encoder_model(self) -> "SupportsEncoderWarmup | None":
         """Unwrap model wrappers and return it if it implements SupportsEncoderWarmup."""
         m = self.model_runner.model
@@ -2705,6 +2745,7 @@ class NeuronWorker(WorkerBase):
         """
         prefill_buckets = [] if skip_prefill else self._prefill_compile_targets()
         decode_targets = [] if skip_decode else self._decode_compile_targets()
+        mixed_targets = [] if skip_decode else self._mixed_compile_targets()
 
         encoder_jobs = (
             []
@@ -2724,6 +2765,12 @@ class NeuronWorker(WorkerBase):
                 len(decode_targets),
                 decode_targets,
             )
+        if mixed_targets:
+            logger.info(
+                "Extracting %d mixed compile targets: %s",
+                len(mixed_targets),
+                mixed_targets,
+            )
 
         if encoder_jobs:
             logger.info(
@@ -2738,7 +2785,11 @@ class NeuronWorker(WorkerBase):
             decode_targets, native_compile_only=native_compile_only
         )
 
-        target_jobs = prefill_jobs + decode_jobs + encoder_jobs
+        mixed_jobs = self._build_mixed_trace_jobs(
+            mixed_targets, native_compile_only=native_compile_only
+        )
+
+        target_jobs = prefill_jobs + decode_jobs + mixed_jobs + encoder_jobs
 
         # Native only: without this the parent compiles every drafter graph
         # serially during warmup. The XLA route captures the drafter through
@@ -2825,6 +2876,10 @@ class NeuronWorker(WorkerBase):
             self._extract_prefill_graphs_sequential(prefill_buckets)
         if not skip_decode:
             self._extract_decode_graphs_sequential(decode_targets)
+            for chunk_bucket, batch_size, ctx_bucket in mixed_targets:
+                self.model_runner.extract_mixed_graphs(
+                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket
+                )
         if not skip_encoder:
             self._extract_encoder_graphs()
 
@@ -3220,6 +3275,28 @@ class NeuronWorker(WorkerBase):
                 raise RuntimeError(
                     f"Model warmup failed for decode "
                     f"(batch={batch_size}, seq={ctx_bucket}). Error: {e}"
+                ) from e
+
+    def _warmup_mixed(self) -> None:
+        """Run mixed-step warmup for all mixed compile targets."""
+        targets = self._mixed_compile_targets()
+        for i, (chunk_bucket, batch_size, ctx_bucket) in enumerate(targets, 1):
+            logger.info(
+                "\n[%s/%s] Warming up mixed (chunk=%s, batch=%s, seq=%s)",
+                i,
+                len(targets),
+                chunk_bucket,
+                batch_size,
+                ctx_bucket,
+            )
+            try:
+                self.model_runner.warmup_mixed(
+                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket
+                )
+            except Exception as e:
+                raise RuntimeError(
+                    f"Model warmup failed for mixed (chunk={chunk_bucket}, "
+                    f"batch={batch_size}, seq={ctx_bucket}). Error: {e}"
                 ) from e
 
     # VISIONGRAD: the grad mode comes from _encoder_grad_context, which the trace

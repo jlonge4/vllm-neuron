@@ -2035,6 +2035,7 @@ class NeuronPlatform(Platform):
                 "NOT overriding with custom Neuron scheduler",
                 scheduler_config.scheduler_cls,
             )
+        cls._validate_mixed_batching(vllm_config, use_v2_runner)
         # Last: the mode reads the scheduling, executor and parallel settings above.
         cls._resolve_neuron_offload_xfer_mode(vllm_config)
 
@@ -2668,6 +2669,101 @@ class NeuronPlatform(Platform):
             "another rank runs jump-forward decoding. Set max_jump_forward_tokens "
             "to 0, or run with data_parallel_size 1."
         )
+
+    @staticmethod
+    def _validate_mixed_batching(vllm_config, use_v2_runner: bool) -> None:
+        """Reject configs that ``neuron_config.mixed_batching`` does not support.
+
+        A mixed step runs one prefill chunk of up to ``C`` tokens and the
+        running decode rows in one graph. Version 1 supports a dense Llama
+        model on Model Runner V2 with tensor parallelism only, a BF16 KV cache
+        and segmented prefill. ``C`` is ``long_prefill_token_threshold``.
+        Does nothing when the flag is off.
+        """
+        neuron_config = vllm_config.additional_config.get("neuron_config") or {}
+        if not neuron_config.get("mixed_batching", False):
+            return
+        if neuron_config["mixed_batching"] is not True:
+            raise ValueError(
+                "neuron_config.mixed_batching must be a bool, got "
+                f"{neuron_config['mixed_batching']!r}."
+            )
+        unsupported = []
+        if not use_v2_runner:
+            unsupported.append("Model Runner V1 (mixed batching needs MRv2)")
+        parallel = vllm_config.parallel_config
+        if parallel.data_parallel_size > 1:
+            unsupported.append("data parallelism")
+        if getattr(parallel, "enable_expert_parallel", False):
+            unsupported.append("expert parallelism")
+        if getattr(parallel, "decode_context_parallel_size", 1) > 1:
+            unsupported.append("decode context parallelism")
+        if neuron_config.get("attention_dp_size", 1) > 1:
+            unsupported.append("attention data parallelism")
+        if vllm_config.speculative_config is not None:
+            unsupported.append("speculative decoding")
+        if neuron_config.get("max_jump_forward_tokens", 0) > 0:
+            unsupported.append("jump-forward decoding")
+        if neuron_config.get("enable_structured_outputs", False):
+            unsupported.append("structured outputs")
+        if vllm_config.lora_config is not None:
+            unsupported.append("LoRA")
+        if vllm_config.kv_transfer_config is not None:
+            unsupported.append("a KV connector")
+        model_config = vllm_config.model_config
+        if getattr(model_config, "enable_prompt_embeds", False):
+            unsupported.append("prompt embeds")
+        if hasattr(model_config.hf_config, "vision_config"):
+            unsupported.append("multimodal models")
+        architectures = getattr(model_config.hf_config, "architectures", None) or []
+        if "LlamaForCausalLM" not in architectures:
+            unsupported.append(f"architectures {architectures} (Llama only)")
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        if cache_dtype not in ("auto", "bfloat16"):
+            unsupported.append(f"KV cache dtype {cache_dtype} (BF16 only)")
+        if unsupported:
+            raise ValueError(
+                "neuron_config.mixed_batching does not support: "
+                + "; ".join(unsupported)
+                + "."
+            )
+
+        scheduler_config = vllm_config.scheduler_config
+        chunk = scheduler_config.long_prefill_token_threshold
+        if not chunk or chunk <= 0:
+            raise ValueError(
+                "neuron_config.mixed_batching needs --long-prefill-token-threshold "
+                "set to the mixed chunk size C (a multiple of 128)."
+            )
+        if chunk % 128:
+            raise ValueError(
+                f"The mixed chunk size (long_prefill_token_threshold={chunk}) must "
+                "be a multiple of 128, the segmented prefill tile."
+            )
+        block_size = vllm_config.cache_config.block_size
+        if block_size and chunk % block_size:
+            raise ValueError(
+                f"The mixed chunk size (long_prefill_token_threshold={chunk}) must "
+                f"be a multiple of block_size={block_size}, so every chunk "
+                "starts on a block."
+            )
+        max_num_seqs = scheduler_config.max_num_seqs
+        if scheduler_config.max_num_batched_tokens < chunk + max_num_seqs:
+            raise ValueError(
+                "neuron_config.mixed_batching needs max_num_batched_tokens >= "
+                f"C + max_num_seqs = {chunk} + {max_num_seqs}; got "
+                f"{scheduler_config.max_num_batched_tokens}."
+            )
+        if not neuron_config.get("kv_segment_size_buckets"):
+            raise ValueError(
+                "neuron_config.mixed_batching needs kv_segment_size_buckets: the "
+                "chunk runs the segmented prefill kernel."
+            )
+        if not neuron_config.get("num_seqs_buckets"):
+            raise ValueError(
+                "neuron_config.mixed_batching needs num_seqs_buckets: each mixed "
+                "graph is keyed by a decode row bucket."
+            )
 
     @classmethod
     def _validate_dcp_config(cls, vllm_config) -> None:
