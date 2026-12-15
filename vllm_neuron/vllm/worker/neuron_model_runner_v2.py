@@ -4213,9 +4213,12 @@ class NeuronModelRunnerV2:
         if model_input.mixed_num_chunk_tokens:
             from vllm_neuron.vllm.core.scheduler import mixed_bucket_name
 
-            return mixed_bucket_name(
+            bucket_name = mixed_bucket_name(
                 model_input.mixed_num_chunk_tokens, model_input.padded_num_reqs
             )
+            if model_input.kv_segment_size:
+                bucket_name += f"_kv{model_input.kv_segment_size}"
+            return bucket_name
         if model_input.jf_width:
             return f"jf_decode_b{model_input.padded_num_reqs}_s{model_input.jf_width}"
         bucket_name = f"decode_b{model_input.padded_num_reqs}"
@@ -7112,6 +7115,7 @@ class NeuronModelRunnerV2:
         decode_ctx_bucket: int | None,
         device: torch.device | None = None,
         stage: bool = False,
+        segmented: bool | None = None,
     ) -> NeuronModelInput:
         """Upload the operands of one mixed step (see build_mixed_step_inputs).
 
@@ -7119,6 +7123,11 @@ class NeuronModelRunnerV2:
         prefill and decode graphs share ``_assemble_model_input``. Operand keys
         start with ``mixed`` so the persistent step buffers of a mixed graph are
         separate from those of the prefill and decode graphs.
+
+        A chunk with no cached prefix (a first segment) runs flash attention,
+        as a stock prefill bucket does; a chunk after a cached prefix runs
+        segmented prefill. ``segmented`` overrides that choice for the
+        synthetic warmup inputs, which build both graph variants at prior 0.
         """
         rs = self.request_state
         device = self.device if device is None else device
@@ -7139,6 +7148,9 @@ class NeuronModelRunnerV2:
             ],
             max_model_len=self.max_model_len,
         )
+        if segmented is None:
+            segmented = host.cached_seq_len > 0
+        chunk_kv_segment_size = self.kv_segment_size if segmented else 0
 
         def up(arr, *key):
             return self._upload_operand(("mixed", *key), arr, device, stage)
@@ -7174,7 +7186,7 @@ class NeuronModelRunnerV2:
             padded_sample_rows=decode_bucket + 1,
             valid_rows=host.valid_rows,
             cached_seq_len=host.cached_seq_len,
-            kv_segment_size=self.kv_segment_size,
+            kv_segment_size=chunk_kv_segment_size,
             linear_idx=up(host.linear_idx, "linear_idx"),
             slot_mappings=uploaded_slot_mappings,
             swa_kv_pos_offsets=(None,) * len(self.block_sizes),
@@ -7200,13 +7212,15 @@ class NeuronModelRunnerV2:
         batch_size: int,
         ctx_bucket: int | None = None,
         device: torch.device | None = None,
+        segmented: bool = False,
     ) -> NeuronModelInput:
         """Build a synthetic input for one mixed graph shape.
 
         The chunk runs in slot 0 at prior 0 and the decode rows in the next
         slots, each with its own synthetic block row. A request state has
         ``max_num_reqs`` slots, so a full decode bucket next to the chunk has
-        pad rows; the graph shape is the same.
+        pad rows; the graph shape is the same. ``segmented`` selects the
+        graph variant for a chunk after a cached prefix.
         """
         if self.neuron_config.decode_context_length_buckets is None:
             ctx_bucket = None
@@ -7234,10 +7248,15 @@ class NeuronModelRunnerV2:
                 decode_bucket=batch_size,
                 decode_ctx_bucket=ctx_bucket,
                 device=device,
+                segmented=segmented,
             )
 
     def warmup_mixed(
-        self, chunk_bucket: int, batch_size: int, ctx_bucket: int | None = None
+        self,
+        chunk_bucket: int,
+        batch_size: int,
+        ctx_bucket: int | None = None,
+        segmented: bool = False,
     ) -> None:
         """Compile one mixed graph via the synthetic mixed input."""
         if chunk_bucket not in self.mixed_chunk_buckets:
@@ -7249,7 +7268,7 @@ class NeuronModelRunnerV2:
         with scoped_compiler_args(self.resolve_graph_compiler_args("decode")):
             self._warmup(
                 self._build_mixed_synthetic_inputs(
-                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket
+                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket, segmented=segmented
                 )
             )
 
@@ -7259,18 +7278,24 @@ class NeuronModelRunnerV2:
         batch_size: int,
         ctx_bucket: int | None = None,
         device: torch.device | None = None,
+        segmented: bool = False,
     ) -> None:
         """Capture one mixed graph in the current process."""
         logger.info(
-            "Capturing mixed graph for: chunk=%s, batch_size=%s, ctx=%s",
+            "Capturing mixed graph for: chunk=%s, batch_size=%s, ctx=%s, segmented=%s",
             chunk_bucket,
             batch_size,
             ctx_bucket,
+            segmented,
         )
         with scoped_compiler_args(self.resolve_graph_compiler_args("decode")):
             self._capture_model_input(
                 self._build_mixed_synthetic_inputs(
-                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket, device=device
+                    chunk_bucket,
+                    batch_size,
+                    ctx_bucket=ctx_bucket,
+                    device=device,
+                    segmented=segmented,
                 )
             )
 

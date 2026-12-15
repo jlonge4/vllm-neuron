@@ -301,17 +301,20 @@ def test_mixed_attention_metadata():
     assert decode["max_query_len"] == decode["decode_token_threshold"] == 1
     assert decode["max_blocks_per_seq"] == 64
     assert "cached_seq_len" not in decode
-    with pytest.raises(ValueError, match="segment"):
-        fa.build_mixed_attention_metadata(
-            _groups(),
-            num_chunk_tokens=C,
-            chunk_block_tables=[chunk_table],
-            chunk_slot_mappings=[torch.zeros(C, dtype=torch.int64)],
-            cached_seq_len=cached,
-            kv_segment_size=0,
-            decode_block_tables=[decode_table],
-            decode_slot_mappings=[torch.zeros(B, dtype=torch.int64)],
-        )
+    # A first segment (no cached prefix) runs flash attention: segment size 0.
+    first = fa.build_mixed_attention_metadata(
+        _groups(),
+        num_chunk_tokens=C,
+        chunk_block_tables=[chunk_table],
+        chunk_slot_mappings=[torch.zeros(C, dtype=torch.int64)],
+        cached_seq_len=torch.zeros(1, 1, dtype=torch.int32),
+        kv_segment_size=0,
+        decode_block_tables=[decode_table],
+        decode_slot_mappings=[torch.zeros(B, dtype=torch.int64)],
+    )
+    first_chunk = first["layers.0.self_attn"]["mixed_chunk"]["layers.0.self_attn"]
+    assert first_chunk["max_query_len"] == C
+    assert not first_chunk.get("kv_segment_size")
 
 
 class _RecordingModel(torch.nn.Module):

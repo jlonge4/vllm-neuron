@@ -6,13 +6,16 @@ LlamaForCausalLM on 2 CPU ranks (TP2) through the CPU fallback paths of the
 kernels. Two requests share the paged KV cache:
 
 * request A, a decode row: its 40-token prompt is prefilled first;
-* request B, a chunked prompt: its first 128 tokens are prefilled first.
+* request B, a prompt prefilled in chunks.
 
-From that cache state the reference arm runs B's second chunk (tokens
-128..227) as a stock segmented prefill step, then A's next token as a stock
-decode step. The mixed arm runs both in one mixed step: rows
-[chunk 128 | decode 2], one decode row padded. The logits of B's last chunk
-token and of A's decode row, and every written KV row, must match.
+Two cases. cached_prefix: B's first 128 tokens are prefilled first, and the
+chunk is tokens 128..227, a stock segmented prefill. first_segment: the chunk
+is B's tokens 0..99 with no cached prefix, a stock flash-attention prefill.
+From that cache state the reference arm runs the chunk as a stock prefill
+step, then A's next token as a stock decode step. The mixed arm runs both in
+one mixed step: rows [chunk 128 | decode 2], one decode row padded. The
+logits of the chunk's last token and of A's decode row, and every written
+KV row, must match.
 
 Run with (Linux x86_64, Neuron packages installed, no device needed):
     VLLM_NEURON_CPU_MODE=1 pytest \
@@ -212,24 +215,27 @@ def _decode_step(token, blocks, position):
     )
 
 
-def _mixed_step(tokens_b, token_a):
-    """Inputs of the mixed step: B's second chunk and A's decode row (B=2)."""
+def _mixed_step(tokens_b, token_a, start, length, kv_segment_size):
+    """Inputs of a mixed step: one chunk of B and A's decode row (B=2 rows).
+
+    ``start`` is the chunk's prior; ``kv_segment_size`` 0 runs the chunk as a
+    first segment (flash attention), nonzero as segmented prefill.
+    """
     from vllm_neuron.vllm.worker.neuron_forward_adapter import (
         build_mixed_attention_metadata,
     )
 
     num_decode_rows = 2
-    start = CHUNK
     width = CHUNK + num_decode_rows
     positions = torch.zeros(width, dtype=torch.int32)
-    positions[:CHUNK2_LEN] = torch.arange(start, start + CHUNK2_LEN)
+    positions[:length] = torch.arange(start, start + length)
     positions[CHUNK] = PROMPT_A
     input_ids = torch.zeros(width, dtype=torch.int32)
-    input_ids[:CHUNK2_LEN] = tokens_b[start : start + CHUNK2_LEN]
+    input_ids[:length] = tokens_b[start : start + length]
     input_ids[CHUNK] = token_a
     chunk_slots = torch.zeros(CHUNK, dtype=torch.int64)
-    chunk_slots[:CHUNK2_LEN] = torch.tensor(
-        _slots(BLOCKS_B, list(range(start, start + CHUNK2_LEN)))
+    chunk_slots[:length] = torch.tensor(
+        _slots(BLOCKS_B, list(range(start, start + length)))
     )
     decode_slots = torch.zeros(num_decode_rows, dtype=torch.int64)
     decode_slots[0] = _slots(BLOCKS_A, [PROMPT_A])[0]
@@ -239,11 +245,11 @@ def _mixed_step(tokens_b, token_a):
         chunk_block_tables=[_table([BLOCKS_B])],
         chunk_slot_mappings=[chunk_slots],
         cached_seq_len=torch.tensor([[start]], dtype=torch.int32),
-        kv_segment_size=KV_SEGMENT,
+        kv_segment_size=kv_segment_size,
         decode_block_tables=[_table([BLOCKS_A, []])],
         decode_slot_mappings=[decode_slots],
     )
-    sampling_positions = torch.tensor([CHUNK2_LEN - 1, CHUNK, CHUNK + 1])
+    sampling_positions = torch.tensor([length - 1, CHUNK, CHUNK + 1])
     return input_ids, positions, metadata, sampling_positions
 
 
@@ -253,7 +259,17 @@ def _run(executor, *args):
 
 
 @pytest.mark.timeout(1800)
-def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint):
+@pytest.mark.parametrize(
+    "case",
+    [
+        # B's second chunk after a 128-token cached prefix: segmented prefill.
+        "cached_prefix",
+        # B's first chunk (no cached prefix): flash attention, as a stock
+        # prefill bucket runs it.
+        "first_segment",
+    ],
+)
+def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case):
     from vllm_neuron import envs
     from vllm_neuron.utils.executor import MPExecutor
 
@@ -264,6 +280,10 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint):
     tokens_a = torch.randint(1, 512, (PROMPT_A,), dtype=torch.int32)
     tokens_b = torch.randint(1, 512, (PROMPT_B,), dtype=torch.int32)
     token_a = 77  # A's sampled token, the input of its decode step
+    if case == "cached_prefix":
+        start, length, segmented = CHUNK, CHUNK2_LEN, True
+    else:
+        start, length, segmented = 0, CHUNK2_LEN, False
 
     executor = MPExecutor(
         world_size=WORLD_SIZE,
@@ -271,25 +291,37 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint):
         device="cpu",
     )
     try:
-        # Shared cache state: A fully prefilled (single-shot), B's first chunk.
+        # Shared cache state: A fully prefilled (single-shot), and for the
+        # cached-prefix case B's first chunk.
         _run(
             executor, "run", *_prefill_step(tokens_a, BLOCKS_A, 0, PROMPT_A, 128, False)
         )
-        _run(executor, "run", *_prefill_step(tokens_b, BLOCKS_B, 0, CHUNK, CHUNK, True))
+        if case == "cached_prefix":
+            _run(
+                executor,
+                "run",
+                *_prefill_step(tokens_b, BLOCKS_B, 0, CHUNK, CHUNK, True),
+            )
         _run(executor, "save")
 
-        # Reference: a segmented prefill step of B's second chunk, then a decode step of A.
+        # Reference: a stock prefill step of B's chunk, then a decode step of A.
         ref_chunk = _run(
             executor,
             "run",
-            *_prefill_step(tokens_b, BLOCKS_B, CHUNK, CHUNK2_LEN, CHUNK, True),
+            *_prefill_step(tokens_b, BLOCKS_B, start, length, CHUNK, segmented),
         )
         ref_decode = _run(executor, "run", *_decode_step(token_a, BLOCKS_A, PROMPT_A))
         ref_caches = _run(executor, "caches")
 
         # Mixed: both in one step, from the same cache state.
         _run(executor, "restore")
-        mixed = _run(executor, "run", *_mixed_step(tokens_b, token_a))
+        mixed = _run(
+            executor,
+            "run",
+            *_mixed_step(
+                tokens_b, token_a, start, length, KV_SEGMENT if segmented else 0
+            ),
+        )
         mixed_caches = _run(executor, "caches")
     finally:
         executor.shutdown()

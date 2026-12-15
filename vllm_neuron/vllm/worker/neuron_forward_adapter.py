@@ -196,8 +196,12 @@ def build_mixed_attention_metadata(
     verify step does with its fixed row width. ``mixed_num_chunk_tokens``
     marks the step as mixed. Attention reads its two parts from
     ``mixed_chunk`` and ``mixed_decode``, two ordinary layer-keyed metadata
-    mappings: a segmented prefill of the chunk and a one-token decode of the
-    rows.
+    mappings: a prefill of the chunk and a one-token decode of the rows.
+
+    ``kv_segment_size`` selects the chunk's attention, as for a stock
+    prefill. 0 is a first segment (no cached prefix): flash attention on the
+    chunk with the paged KV write, as a stock prefill bucket runs it. A
+    nonzero size runs segmented prefill over the cached prefix and the chunk.
 
     Args:
         kv_cache_groups (Sequence[KVCacheGroupSpec]): Cache groups with layer
@@ -206,15 +210,14 @@ def build_mixed_attention_metadata(
         chunk_block_tables: Per group ``[1, width]`` int32 chunk table.
         chunk_slot_mappings: Per group ``[C]`` int64 chunk KV-write slots.
         cached_seq_len: ``[[prior]]`` int32 prior tokens of the chunk.
-        kv_segment_size: Segment size of the chunk's segmented prefill.
+        kv_segment_size: Segment size of the chunk's segmented prefill, or 0
+            for a first segment.
         decode_block_tables: Per group ``[B, ctx width]`` int32 tables.
         decode_slot_mappings: Per group ``[B]`` int64 decode KV-write slots.
 
     Returns:
         A mapping from layer name to its group's mixed metadata dict.
     """
-    if not kv_segment_size:
-        raise ValueError("A mixed step needs a KV segment size for its chunk.")
     chunk = build_attention_metadata(
         kv_cache_groups,
         list(chunk_block_tables),
