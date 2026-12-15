@@ -176,6 +176,85 @@ def build_attention_metadata(
     return metadata
 
 
+def build_mixed_attention_metadata(
+    kv_cache_groups: Sequence[KVCacheGroupSpec],
+    *,
+    num_chunk_tokens: int,
+    chunk_block_tables: Sequence[torch.Tensor],
+    chunk_slot_mappings: Sequence[torch.Tensor],
+    cached_seq_len: torch.Tensor,
+    kv_segment_size: int,
+    decode_block_tables: Sequence[torch.Tensor],
+    decode_slot_mappings: Sequence[torch.Tensor],
+) -> dict[str, dict]:
+    """Build per-layer metadata for a mixed step (one chunk next to decode rows).
+
+    A mixed step has C chunk tokens followed by B decode rows. The model runs
+    the whole step in the decode (replicated) layout, so the top-level dict
+    sets ``max_query_len = decode_token_threshold = C + B``: every check of
+    "prefill or decode" then picks the replicated path, as a speculative
+    verify step does with its fixed row width. ``mixed_num_chunk_tokens``
+    marks the step as mixed. Attention reads its two parts from
+    ``mixed_chunk`` and ``mixed_decode``, two ordinary layer-keyed metadata
+    mappings: a segmented prefill of the chunk and a one-token decode of the
+    rows.
+
+    Args:
+        kv_cache_groups (Sequence[KVCacheGroupSpec]): Cache groups with layer
+            names and block sizes.
+        num_chunk_tokens: Padded chunk width C (a Python int in the graph).
+        chunk_block_tables: Per group ``[1, width]`` int32 chunk table.
+        chunk_slot_mappings: Per group ``[C]`` int64 chunk KV-write slots.
+        cached_seq_len: ``[[prior]]`` int32 prior tokens of the chunk.
+        kv_segment_size: Segment size of the chunk's segmented prefill.
+        decode_block_tables: Per group ``[B, ctx width]`` int32 tables.
+        decode_slot_mappings: Per group ``[B]`` int64 decode KV-write slots.
+
+    Returns:
+        A mapping from layer name to its group's mixed metadata dict.
+    """
+    if not kv_segment_size:
+        raise ValueError("A mixed step needs a KV segment size for its chunk.")
+    chunk = build_attention_metadata(
+        kv_cache_groups,
+        list(chunk_block_tables),
+        chunk_slot_mappings[0],
+        max_query_len=num_chunk_tokens,
+        decode_token_threshold=1,
+        cached_seq_len=cached_seq_len,
+        kv_segment_size=kv_segment_size,
+        slot_mappings=chunk_slot_mappings,
+    )
+    decode = build_attention_metadata(
+        kv_cache_groups,
+        list(decode_block_tables),
+        decode_slot_mappings[0],
+        max_query_len=1,
+        decode_token_threshold=1,
+        slot_mappings=decode_slot_mappings,
+    )
+    num_decode_rows = decode_block_tables[0].shape[0]
+    width = num_chunk_tokens + num_decode_rows
+    metadata: dict[str, dict] = {}
+    for group_idx, group in enumerate(kv_cache_groups):
+        per_layer = {
+            # Generic readers see the decode rows' table and slots.
+            "block_table_tensor": decode_block_tables[group_idx],
+            "slot_mapping": decode_slot_mappings[group_idx],
+            "max_query_len": width,
+            "block_size": group.kv_cache_spec.block_size,
+            "max_blocks_per_seq": decode_block_tables[group_idx].shape[1],
+            "decode_token_threshold": width,
+            "kv_group": group_idx,
+            "mixed_num_chunk_tokens": num_chunk_tokens,
+            "mixed_chunk": chunk,
+            "mixed_decode": decode,
+        }
+        for layer_name in group.layer_names:
+            metadata[layer_name] = per_layer
+    return metadata
+
+
 def _compute_next_device_state(
     token_ids: torch.Tensor,
     num_computed_tokens: torch.Tensor,
@@ -287,6 +366,98 @@ def _prefill_input_ids(
     return torch.where(input_valid_mask, gathered, torch.full_like(gathered, PAD_TOKEN))
 
 
+def _decode_input_ids(
+    token_store: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    prefill_len: torch.Tensor,
+    slot_active_row: torch.Tensor,
+    row_to_slot: torch.Tensor,
+) -> torch.Tensor:
+    """Gather the input token of each decode row from the device state.
+
+    A DI bootstrap slot consumes its first uncached history token. Other
+    slots consume their last sampled token from the store the previous graph
+    updated in place. The store keeps one device address across steps, which
+    a freshly allocated output would not. Select the history token by its
+    computed count.
+
+    Returns:
+        ``[rows]`` input IDs, before the row validity mask.
+    """
+    assert last_sampled_tokens.dtype == token_store.dtype, (
+        "sampled-token store must match token_store dtype before "
+        f"bootstrap selection; got {last_sampled_tokens.dtype} and "
+        f"{token_store.dtype}"
+    )
+    bootstrap_slot = (slot_active_row >= 0) & (num_computed_tokens < prefill_len)
+    bootstrap_col = torch.clamp(
+        num_computed_tokens.to(torch.int64),
+        max=token_store.shape[1] - 1,
+    )
+    bootstrap_token_by_slot = torch.gather(
+        token_store,
+        dim=1,
+        index=bootstrap_col.unsqueeze(1),
+    )
+    decode_token_by_slot = torch.where(
+        bootstrap_slot.unsqueeze(1),
+        bootstrap_token_by_slot,
+        last_sampled_tokens,
+    )
+    placeholder = torch.full_like(row_to_slot, PAD_TOKEN, dtype=token_store.dtype)
+    return build_decode_input_ids_from_store(
+        placeholder, row_to_slot, decode_token_by_slot
+    )
+
+
+def _mixed_input_ids(
+    token_store: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    prefill_len: torch.Tensor,
+    slot_active_row: torch.Tensor,
+    linear_idx: torch.Tensor,
+    decode_row_to_slot: torch.Tensor,
+    input_valid_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Build the ``[C + B]`` input IDs of a mixed step.
+
+    The C chunk tokens gather from the token history as a prefill does, and
+    the B decode rows read the sampled-token store as a decode does.
+
+    Args:
+        token_store: ``[num_state_rows, max_model_len]`` token history.
+        last_sampled_tokens: ``[num_state_rows, 1]`` sampled-token store.
+        num_computed_tokens: ``[num_state_rows]`` computed-token counts.
+        prefill_len: ``[num_state_rows]`` prefill lengths.
+        slot_active_row: ``[num_state_rows]`` output row per slot, or -1.
+        linear_idx: ``[C]`` flat token-history index of the chunk.
+        decode_row_to_slot: ``[B]`` slot of each decode token row.
+        input_valid_mask: ``[C + B]`` mask of the real tokens.
+
+    Returns:
+        ``[C + B]`` input IDs with ``PAD_TOKEN`` on pad tokens.
+    """
+    num_chunk_tokens = linear_idx.shape[0]
+    chunk_ids = _prefill_input_ids(
+        token_store, linear_idx, input_valid_mask[:num_chunk_tokens]
+    )
+    decode_ids = _decode_input_ids(
+        token_store,
+        last_sampled_tokens,
+        num_computed_tokens,
+        prefill_len,
+        slot_active_row,
+        decode_row_to_slot,
+    )
+    decode_valid = input_valid_mask[num_chunk_tokens:]
+    decode_ids = torch.where(
+        decode_valid, decode_ids, torch.full_like(decode_ids, PAD_TOKEN)
+    )
+    return torch.cat([chunk_ids, decode_ids.to(chunk_ids.dtype)])
+
+
 def _prompt_embeds_kwargs(
     inputs_embeds: torch.Tensor | None, is_token_ids: torch.Tensor | None
 ) -> dict:
@@ -366,6 +537,7 @@ class NeuronForwardAdapter(torch.nn.Module):
         jump_forward_tokens: torch.Tensor | None = None,
         jump_forward_num_tokens: torch.Tensor | None = None,
         adapter_ids: torch.Tensor | None = None,
+        mixed_decode_row_to_slot: torch.Tensor | None = None,
     ):
         """Execute one model step and commit state inside the graph.
 
@@ -432,6 +604,9 @@ class NeuronForwardAdapter(torch.nn.Module):
                 row. Required with ``jump_forward_tokens``.
             adapter_ids: Optional ``[T]`` int64 LoRA slot of each token. Omit
                 when LoRA is not enabled.
+            mixed_decode_row_to_slot: ``[B]`` int64 slot of each decode token
+                row of a mixed step (one prefill chunk of ``len(linear_idx)``
+                tokens, then B decode rows). Omit for every other step.
 
         Returns:
             Sampled tokens, updated state tensors, and the non-aliased
@@ -450,42 +625,31 @@ class NeuronForwardAdapter(torch.nn.Module):
         self._touch_kv_caches()
 
         # --- prologue: build input_ids on device (never read on host) ---
-        if linear_idx is not None:
+        if mixed_decode_row_to_slot is not None:
+            # MIXED: the chunk tokens gather like a prefill, the decode rows
+            # read the sampled-token store like a decode.
+            input_ids = _mixed_input_ids(
+                token_store,
+                last_sampled_tokens,
+                num_computed_tokens,
+                prefill_len,
+                slot_active_row,
+                linear_idx,
+                mixed_decode_row_to_slot,
+                input_valid_mask,
+            )
+        elif linear_idx is not None:
             # PREFILL: gather each scored token from its request's stable-slot row in the flattened store.
             input_ids = _prefill_input_ids(token_store, linear_idx, input_valid_mask)
         else:
-            # DECODE: a DI bootstrap slot must consume its first uncached
-            # history token. Other slots consume their last sampled token from
-            # the store the previous graph updated in place. The store keeps
-            # one device address across steps, which a freshly allocated
-            # output would not. Select the history token by its computed count.
-            assert last_sampled_tokens.dtype == token_store.dtype, (
-                "sampled-token store must match token_store dtype before "
-                f"bootstrap selection; got {last_sampled_tokens.dtype} and "
-                f"{token_store.dtype}"
-            )
-            bootstrap_slot = (slot_active_row >= 0) & (
-                num_computed_tokens < prefill_len
-            )
-            bootstrap_col = torch.clamp(
-                num_computed_tokens.to(torch.int64),
-                max=token_store.shape[1] - 1,
-            )
-            bootstrap_token_by_slot = torch.gather(
+            # DECODE: see _decode_input_ids for the bootstrap selection.
+            input_ids = _decode_input_ids(
                 token_store,
-                dim=1,
-                index=bootstrap_col.unsqueeze(1),
-            )
-            decode_token_by_slot = torch.where(
-                bootstrap_slot.unsqueeze(1),
-                bootstrap_token_by_slot,
                 last_sampled_tokens,
-            )
-            placeholder = torch.full_like(
-                row_to_slot, PAD_TOKEN, dtype=token_store.dtype
-            )
-            input_ids = build_decode_input_ids_from_store(
-                placeholder, row_to_slot, decode_token_by_slot
+                num_computed_tokens,
+                prefill_len,
+                slot_active_row,
+                row_to_slot,
             )
             if jump_forward_tokens is not None:
                 # Each row feeds its carried token and then its forced tokens.

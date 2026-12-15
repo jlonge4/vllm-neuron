@@ -599,6 +599,15 @@ class LlamaAttention(nn.Module):
         - Decode: fused megakernel handles TP internally
         """
         layer_name = f"layers.{self.layer_idx}.self_attn"
+        if "mixed_num_chunk_tokens" in attn_metadata[layer_name]:
+            # Mixed step: one prefill chunk and decode rows, all on every rank.
+            return self.forward_mixed(
+                hidden_states,
+                positions,
+                position_embeddings,
+                attn_metadata,
+                adapter_ids,
+            )
         max_query_len = attn_metadata[layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[layer_name]["decode_token_threshold"]
 
@@ -626,6 +635,71 @@ class LlamaAttention(nn.Module):
                 attn_metadata,
                 adapter_ids,
             )
+
+    # ── Mixed path ───────────────────────────────────────────────────────
+
+    def forward_mixed(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.LongTensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: object,
+        adapter_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Mixed step: one prefill chunk and B decode rows, split by rows.
+
+        >>> PARALLELISM: every rank holds all C + B rows (the decode layout).
+        Each part computes its partial O-proj output for this rank's heads;
+        one all-reduce over the TP group sums both parts. <<<
+
+        Rows are ``[chunk (C) | decode (B)]``. The chunk runs the segmented
+        prefill core (qkv kernel with the in-kernel K/V write, then
+        ``attention_segmented_cte`` over the paged cache). The decode rows run
+        the decode core (``attention_block_tkg``, which writes their K/V in
+        place). The two write disjoint cache slots. ``C`` is a Python int, so
+        the slices are static.
+
+        Args:
+            hidden_states: ``[C + B, H]`` normalized hidden states.
+            positions: ``[C + B]`` positions.
+            position_embeddings: ``(cos, sin)``, each ``[C + B, Dh]``.
+            attn_metadata: Mixed metadata (``build_mixed_attention_metadata``).
+            adapter_ids: Must be None; LoRA is not supported in a mixed step.
+
+        Returns:
+            ``[C + B, H]`` attention output, all-reduced over the TP group.
+        """
+        if adapter_ids is not None:
+            raise NotImplementedError("LoRA is not supported in a mixed step")
+        if self.dcp_size > 1 or self.attention_dp_size > 1:
+            raise NotImplementedError(
+                "A mixed step supports tensor parallelism only (no DCP, no "
+                "attention DP)."
+            )
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        meta = attn_metadata[layer_name]
+        num_chunk_tokens = meta["mixed_num_chunk_tokens"]
+        cos, sin = position_embeddings
+        chunk_out = self.forward_prefill(
+            hidden_states[:num_chunk_tokens],
+            positions[:num_chunk_tokens],
+            (cos[:num_chunk_tokens], sin[:num_chunk_tokens]),
+            meta["mixed_chunk"],
+            reduce_output=False,
+        )
+        decode_out = self.forward_decode(
+            hidden_states[num_chunk_tokens:],
+            positions[num_chunk_tokens:],
+            (cos[num_chunk_tokens:], sin[num_chunk_tokens:]),
+            meta["mixed_decode"],
+            reduce_output=False,
+        )
+        output = torch.cat(
+            [chunk_out, decode_out.reshape(-1, chunk_out.shape[-1])], dim=0
+        )
+        # >>> PARALLELISM: one all-reduce for both parts <<<
+        self.attn_tp_group.all_reduce(output)
+        return output
 
     # ── Prefill path ─────────────────────────────────────────────────────
 
@@ -678,6 +752,7 @@ class LlamaAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
         adapter_ids: torch.Tensor | None = None,
+        reduce_output: bool = True,
     ) -> torch.Tensor:
         """Prefill: full-sequence attention with flash attention.
 
@@ -687,6 +762,9 @@ class LlamaAttention(nn.Module):
         3. KV cache update         >>> PARALLELISM: per-rank cache <<<
         4. Flash attention          <-- MODEL-SPECIFIC: no sinks, no sliding window
         5. Output projection       >>> PARALLELISM: reduce-scatter after O proj <<<
+
+        ``reduce_output=False`` returns this rank's partial O-proj output and
+        leaves the reduce to the caller (``forward_mixed``).
         """
         if attn_metadata is None:
             return torch.zeros_like(hidden_states)
@@ -902,7 +980,7 @@ class LlamaAttention(nn.Module):
                 lora_o_input, lora_o_A, self.lora_o_B, adapter_ids
             )
         # >>> PARALLELISM: Reduce-scatter to return to SP layout <<<
-        if self.world_size > 1:
+        if reduce_output and self.world_size > 1:
             attn_output = self.tp_group.reduce_scatter(attn_output, dim=0)
 
         return attn_output.contiguous()
@@ -916,6 +994,7 @@ class LlamaAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
         adapter_ids: torch.Tensor | None = None,
+        reduce_output: bool = True,
     ):
         """Decode: fused megakernel for single-token generation.
 
@@ -923,6 +1002,9 @@ class LlamaAttention(nn.Module):
         >>> PARALLELISM: With attention DP, Q/O are sharded across TP*attention DP. <<<
 
         <-- MODEL-SPECIFIC: No sink tokens, no sliding window, no attention bias.
+
+        ``reduce_output=False`` returns this rank's partial O-proj output and
+        leaves the all-reduce to the caller (``forward_mixed``).
         """
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
@@ -1092,7 +1174,8 @@ class LlamaAttention(nn.Module):
         )
 
         # >>> PARALLELISM: Sum O-proj partials across TP * attn_dp supergroup <<<
-        self.attn_tp_group.all_reduce(output)
+        if reduce_output:
+            self.attn_tp_group.all_reduce(output)
 
         return output
 

@@ -49,6 +49,9 @@ __all__ = [
     "build_token_bitmask",
     "build_logit_mask",
     "build_lora_adapter_ids",
+    "MixedStepHostInputs",
+    "build_mixed_step_inputs",
+    "split_mixed_rows",
     "compute_slot_mapping_cpu",
 ]
 
@@ -139,6 +142,22 @@ class NeuronModelInput:
     # Multi-LoRA: [P] / [B] int64 LoRA slot of each token. Slot 0 is the base
     # model. None when LoRA is not enabled.
     adapter_ids: torch.Tensor | None = None
+    # Mixed step only (zero / None otherwise): one prefill chunk of C padded
+    # tokens and B padded decode rows in one graph. Tokens are laid out
+    # [chunk | decode | pad]; ``positions``, ``slot_mapping(s)`` and
+    # ``input_valid_mask`` cover all C + B tokens, ``linear_idx`` covers the
+    # C chunk tokens, and ``block_tables`` are the decode tables. The output
+    # rows (``sampling_positions``, ``row_to_slot``, ``valid_rows``) keep the
+    # active row order. See build_mixed_step_inputs.
+    mixed_num_chunk_tokens: int = 0
+    # Per group [1, width] int32 kernel block table of the chunk request.
+    mixed_chunk_block_tables: tuple[torch.Tensor, ...] | None = None
+    # Per group [C] int64 KV-write slots of the chunk tokens.
+    mixed_chunk_slot_mappings: tuple[torch.Tensor, ...] | None = None
+    # Per group [B] int64 KV-write slots of the decode rows.
+    mixed_decode_slot_mappings: tuple[torch.Tensor, ...] | None = None
+    # [B] int64 stable slot of each decode token row, sink for pad rows.
+    mixed_decode_row_to_slot: torch.Tensor | None = None
 
 
 def build_flat_positions(
@@ -715,3 +734,255 @@ def build_lora_adapter_ids(
     else:
         adapter_ids[: req_indices.shape[0]] = row_slots[req_indices]
     return adapter_ids
+
+
+@dataclass(frozen=True)
+class MixedStepHostInputs:
+    """Host operands of one mixed step (one prefill chunk next to decode rows).
+
+    Token rows are ``[chunk (C) | decode (B)]``: the chunk's L real tokens come
+    first and are back padded to C, then one token per decode row, padded to
+    B. Output rows keep the active row order, and there are ``B + 1`` of them:
+    the chunk row samples at its last real token, a decode row at its token.
+
+    Attributes:
+        positions: ``[C + B]`` int32 positions, 0 on pad tokens.
+        input_valid_mask: ``[C + B]`` bool, True on real tokens.
+        linear_idx: ``[C]`` int64 token-history gather index of the chunk.
+        chunk_block_tables: Per group ``[1, width]`` int32 kernel block table
+            of the chunk request (full width, ``-1`` sentinel).
+        chunk_slot_mappings: Per group ``[C]`` int64 KV-write slots, the null
+            block on pad tokens.
+        decode_block_tables: Per group ``[B, ctx width]`` int32 kernel tables.
+        decode_slot_mappings: Per group ``[B]`` int64 KV-write slots.
+        decode_row_to_slot: ``[B]`` int64 stable slot of each decode token row,
+            the sink slot on pad rows.
+        cached_seq_len: The chunk's prior tokens (a multiple of the block size).
+        sampling_positions: ``[B + 1]`` int64 token row sampled by each output row.
+        row_to_slot: ``[B + 1]`` int64 stable slot of each output row.
+        slot_active_row: ``[num_state_rows]`` int32 output row of each slot, -1.
+        query_len_by_slot: ``[num_state_rows]`` int32 scheduled tokens by slot.
+        valid_rows: ``B + 1`` host flags: the chunk row on its final chunk,
+            every real decode row.
+        sample_position_ids: Absolute position of each sampled token.
+    """
+
+    positions: np.ndarray
+    input_valid_mask: np.ndarray
+    linear_idx: np.ndarray
+    chunk_block_tables: list[np.ndarray]
+    chunk_slot_mappings: list[np.ndarray]
+    decode_block_tables: list[np.ndarray]
+    decode_slot_mappings: list[np.ndarray]
+    decode_row_to_slot: np.ndarray
+    cached_seq_len: int
+    sampling_positions: np.ndarray
+    row_to_slot: np.ndarray
+    slot_active_row: np.ndarray
+    query_len_by_slot: np.ndarray
+    valid_rows: tuple[bool, ...]
+    sample_position_ids: tuple[int, ...]
+
+
+def split_mixed_rows(
+    num_computed: np.ndarray,
+    prefill_lens: np.ndarray,
+    padded_token_counts: np.ndarray,
+) -> int | None:
+    """Return the active row of the prefill chunk of a mixed step, or None.
+
+    A row is a prefill row while its computed count is below its prefill
+    length and its padded width is above one. A mixed step has exactly one
+    prefill row and at least one decode row.
+
+    Args:
+        num_computed: ``[num_active]`` host computed counts.
+        prefill_lens: ``[num_active]`` prefill lengths.
+        padded_token_counts: ``[num_active]`` padded scheduled widths.
+
+    Returns:
+        The chunk row index, or None when the step is not mixed.
+
+    Raises:
+        RuntimeError: If the step mixes decode rows with more than one
+            prefill row.
+
+    Example:
+        >>> split_mixed_rows(np.array([0, 70]), np.array([900, 64]), np.array([512, 1]))
+        0
+    """
+    prefill = (np.asarray(num_computed) < np.asarray(prefill_lens)) & (
+        np.asarray(padded_token_counts) > 1
+    )
+    num_prefill = int(prefill.sum())
+    if num_prefill == 0 or num_prefill == prefill.shape[0]:
+        return None
+    if num_prefill > 1:
+        raise RuntimeError(
+            f"A mixed step holds one prefill chunk, got {num_prefill} prefill rows "
+            f"next to {prefill.shape[0] - num_prefill} decode rows."
+        )
+    return int(np.nonzero(prefill)[0][0])
+
+
+def build_mixed_step_inputs(
+    state: NeuronRequestState,
+    idx_mapping_np: np.ndarray,
+    num_computed: np.ndarray,
+    query_lens: np.ndarray,
+    prefill_lens: np.ndarray,
+    *,
+    chunk_row: int,
+    chunk_bucket: int,
+    decode_bucket: int,
+    decode_ctx_num_blocks: Sequence[int | None],
+    max_model_len: int,
+) -> MixedStepHostInputs:
+    """Build the host operands of one mixed step.
+
+    The chunk and the decode rows each get the operands their own attention
+    kernel reads: the chunk a full-width block table, its prior length and its
+    KV-write slots for the segmented prefill kernel; the decode rows a table
+    trimmed to the context bucket and one KV-write slot each for the decode
+    kernel. The two parts write disjoint KV slots (different requests; pads
+    write the null block).
+
+    Args:
+        state: Request state that owns the block tables and the sink slot.
+        idx_mapping_np: ``[num_active]`` stable slots in active row order.
+        num_computed: ``[num_active]`` host computed counts.
+        query_lens: ``[num_active]`` scheduled token counts.
+        prefill_lens: ``[num_active]`` prefill lengths.
+        chunk_row: Active row of the prefill chunk (see split_mixed_rows).
+        chunk_bucket: Padded chunk width C.
+        decode_bucket: Padded decode row count B.
+        decode_ctx_num_blocks: Per group decode table width in blocks, or None
+            for the full width.
+        max_model_len: Token-history row width.
+
+    Returns:
+        The host operands.
+
+    Raises:
+        AssertionError: If a row breaks the mixed layout: the chunk is longer
+            than C, a decode row has more than one token, or there are more
+            decode rows than B.
+    """
+    idx_mapping_np = np.asarray(idx_mapping_np, dtype=np.int64)
+    num_computed = np.asarray(num_computed, dtype=np.int64)
+    query_lens = np.asarray(query_lens, dtype=np.int64)
+    prefill_lens = np.asarray(prefill_lens, dtype=np.int64)
+    num_active = idx_mapping_np.shape[0]
+    C, B = int(chunk_bucket), int(decode_bucket)
+    decode_rows = [r for r in range(num_active) if r != chunk_row]
+    num_decode = len(decode_rows)
+    chunk_slot = int(idx_mapping_np[chunk_row])
+    L = int(query_lens[chunk_row])
+    start = int(num_computed[chunk_row])
+    assert 0 < L <= C, f"mixed chunk has {L} tokens, bucket {C}"
+    assert start + L <= int(prefill_lens[chunk_row]), (
+        f"mixed chunk [{start}, {start + L}) overshoots its prefill length "
+        f"{int(prefill_lens[chunk_row])}"
+    )
+    assert 0 < num_decode <= B, f"{num_decode} decode rows for bucket {B}"
+    assert (query_lens[decode_rows] == 1).all(), (
+        f"mixed decode rows take one token each, got {query_lens[decode_rows].tolist()}"
+    )
+    decode_slots = idx_mapping_np[decode_rows]
+    decode_counts = num_computed[decode_rows]
+
+    # Token rows: positions and validity.
+    positions = np.zeros(C + B, dtype=np.int32)
+    positions[:L] = np.arange(start, start + L)
+    positions[C : C + num_decode] = decode_counts
+    input_valid_mask = np.zeros(C + B, dtype=bool)
+    input_valid_mask[:L] = True
+    input_valid_mask[C : C + num_decode] = True
+    assert int(positions.max()) < max_model_len, "position >= max_model_len"
+    linear_idx, _ = build_prefill_linear_idx(
+        idx_mapping_np[[chunk_row]],
+        num_computed[[chunk_row]],
+        query_lens[[chunk_row]],
+        max_model_len,
+        C,
+    )
+
+    # Per group block tables and KV-write slots of each part.
+    chunk_slot_arr = np.array([chunk_slot], dtype=np.int64)
+    chunk_positions = np.arange(start, start + L, dtype=np.int64)
+    chunk_block_tables, chunk_slot_mappings = [], []
+    decode_block_tables, decode_slot_mappings = [], []
+    for group, block_size in enumerate(state.block_sizes):
+        chunk_block_tables.append(
+            build_kernel_block_rows(
+                state, group, chunk_slot_arr, 1, output_device=torch.device("cpu")
+            ).numpy()
+        )
+        chunk_raw = gather_block_rows_raw(state, group, chunk_slot_arr, 1)
+        chunk_slots = np.full(C, NULL_BLOCK_ID, dtype=np.int64)
+        chunk_slots[:L] = build_slot_mapping(
+            chunk_raw, chunk_positions, np.zeros(L, dtype=np.int64), block_size
+        )
+        chunk_slot_mappings.append(chunk_slots)
+        decode_block_tables.append(
+            build_kernel_block_rows(
+                state,
+                group,
+                decode_slots,
+                B,
+                width=decode_ctx_num_blocks[group],
+                output_device=torch.device("cpu"),
+            ).numpy()
+        )
+        decode_raw = gather_block_rows_raw(state, group, decode_slots, B)
+        decode_slot_map = np.full(B, NULL_BLOCK_ID, dtype=np.int64)
+        decode_slot_map[:num_decode] = build_slot_mapping(
+            decode_raw[:num_decode],
+            decode_counts,
+            np.arange(num_decode, dtype=np.int64),
+            block_size,
+        )
+        decode_slot_mappings.append(decode_slot_map)
+
+    decode_row_to_slot = np.full(B, state.sink_slot, dtype=np.int64)
+    decode_row_to_slot[:num_decode] = decode_slots
+
+    # Output rows in active order: the chunk row samples its last real token,
+    # decode row d samples token row C + d. Pad rows name the sink slot.
+    num_out = B + 1
+    sampling_positions = np.zeros(num_out, dtype=np.int64)
+    row_to_slot = np.full(num_out, state.sink_slot, dtype=np.int64)
+    row_to_slot[:num_active] = idx_mapping_np
+    for d, row in enumerate(decode_rows):
+        sampling_positions[row] = C + d
+    sampling_positions[chunk_row] = L - 1
+    final_chunk = start + L >= int(prefill_lens[chunk_row])
+    valid_rows = tuple(
+        (final_chunk if row == chunk_row else True) if row < num_active else False
+        for row in range(num_out)
+    )
+
+    slot_active_row = np.full(state.num_state_rows, -1, dtype=np.int32)
+    query_len_by_slot = np.zeros(state.num_state_rows, dtype=np.int32)
+    for row in range(num_active):
+        slot = int(idx_mapping_np[row])
+        slot_active_row[slot] = row
+        query_len_by_slot[slot] = int(query_lens[row])
+
+    return MixedStepHostInputs(
+        positions=positions,
+        input_valid_mask=input_valid_mask,
+        linear_idx=linear_idx,
+        chunk_block_tables=chunk_block_tables,
+        chunk_slot_mappings=chunk_slot_mappings,
+        decode_block_tables=decode_block_tables,
+        decode_slot_mappings=decode_slot_mappings,
+        decode_row_to_slot=decode_row_to_slot,
+        cached_seq_len=start,
+        sampling_positions=sampling_positions,
+        row_to_slot=row_to_slot,
+        slot_active_row=slot_active_row,
+        query_len_by_slot=query_len_by_slot,
+        valid_rows=valid_rows,
+        sample_position_ids=tuple(int(positions[p]) for p in sampling_positions),
+    )

@@ -1,0 +1,305 @@
+# SPDX-License-Identifier: Apache-2.0
+"""A mixed Llama step equals a separate prefill step plus a decode step.
+
+The test makes a tiny random Llama checkpoint and runs the Neuron
+LlamaForCausalLM on 2 CPU ranks (TP2) through the CPU fallback paths of the
+kernels. Two requests share the paged KV cache:
+
+* request A, a decode row: its 40-token prompt is prefilled first;
+* request B, a chunked prompt: its first 128 tokens are prefilled first.
+
+From that cache state the reference arm runs B's second chunk (tokens
+128..227) as a stock segmented prefill step, then A's next token as a stock
+decode step. The mixed arm runs both in one mixed step: rows
+[chunk 128 | decode 2], one decode row padded. The logits of B's last chunk
+token and of A's decode row, and every written KV row, must match.
+
+Run with (Linux x86_64, Neuron packages installed, no device needed):
+    VLLM_NEURON_CPU_MODE=1 pytest \
+        test/unit/mixed_batching/test_cpu_llama_mixed_step.py -v
+"""
+
+import importlib.util
+from functools import partial
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytestmark = [
+    pytest.mark.skipif(
+        importlib.util.find_spec("libtorch_neuronx_lite") is None
+        or importlib.util.find_spec("nkilib") is None,
+        reason="needs the Neuron packages (libtorch-neuronx-lite, nkilib)",
+    ),
+]
+
+WORLD_SIZE = 2
+BLOCK_SIZE = 32
+NUM_BLOCKS = 24
+MAX_MODEL_LEN = 1024
+KV_SEGMENT = 512
+CHUNK = 128
+NUM_LAYERS = 2
+WIDTH = MAX_MODEL_LEN // BLOCK_SIZE
+
+# Block rows of the two requests (block 0 is the null block).
+BLOCKS_A = [1, 2]
+BLOCKS_B = list(range(3, 13))
+PROMPT_A = 40
+PROMPT_B = 300
+CHUNK2_LEN = 100  # tokens 128..227 of B, padded to CHUNK
+
+
+def _tiny_llama_config():
+    from transformers import LlamaConfig as HFLlamaConfig
+
+    return HFLlamaConfig(
+        vocab_size=512,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=NUM_LAYERS,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=MAX_MODEL_LEN,
+        rms_norm_eps=1e-5,
+        rope_theta=10000.0,
+        tie_word_embeddings=False,
+        architectures=["LlamaForCausalLM"],
+    )
+
+
+@pytest.fixture(scope="module")
+def tiny_checkpoint(tmp_path_factory):
+    from transformers import LlamaForCausalLM as HFLlama
+
+    torch.manual_seed(0)
+    model = HFLlama(_tiny_llama_config()).float()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith("layernorm.weight") or name == "model.norm.weight":
+                p.copy_(1.0 + 0.1 * torch.randn_like(p))
+            else:
+                p.copy_(0.05 * torch.randn_like(p))
+    path = str(tmp_path_factory.mktemp("tiny_llama"))
+    model.save_pretrained(path, safe_serialization=True)
+    return path
+
+
+class _Harness(torch.nn.Module):
+    """One rank's Llama with its own KV caches and a cache snapshot."""
+
+    def __init__(self, checkpoint_path: str):
+        super().__init__()
+        from transformers import AutoConfig
+
+        from vllm_neuron.model.llama3.model import LlamaForCausalLM
+        from vllm_neuron.model.neuron_config import NeuronConfig
+
+        hf_config = AutoConfig.from_pretrained(checkpoint_path)
+        hf_config.torch_dtype = torch.bfloat16
+        neuron_config = NeuronConfig(on_device_sampling_config=None)
+        self.model = LlamaForCausalLM.from_configs(hf_config, neuron_config)
+        self.model.load_weights(checkpoint_path, torch.device("cpu"), None)
+        self.model = self.model.to(torch.bfloat16).eval()
+        attn = self.model.model.layers[0].self_attn
+        shape = (
+            NUM_BLOCKS,
+            attn.num_key_value_heads_per_rank,
+            BLOCK_SIZE,
+            attn.head_dim,
+        )
+        self.caches = {
+            f"layers.{i}.self_attn": [
+                torch.zeros(shape, dtype=torch.bfloat16),
+                torch.zeros(shape, dtype=torch.bfloat16),
+            ]
+            for i in range(NUM_LAYERS)
+        }
+        self.model.bind_kv_cache(self.caches)
+        self.saved = None
+
+    def forward(self, op, *args):
+        if op == "save":
+            self.saved = {k: [t.clone() for t in v] for k, v in self.caches.items()}
+            return None
+        if op == "restore":
+            for k, v in self.caches.items():
+                for dst, src in zip(v, self.saved[k]):
+                    dst.copy_(src)
+            return None
+        if op == "caches":
+            return {k: [t.clone() for t in v] for k, v in self.caches.items()}
+        input_ids, positions, metadata, sampling_positions = args
+        with torch.no_grad():
+            return self.model(
+                input_ids=input_ids,
+                positions=positions,
+                attn_metadata=metadata,
+                sampling_positions=sampling_positions,
+            )
+
+
+def _groups():
+    spec = SimpleNamespace(block_size=BLOCK_SIZE)
+    names = [f"layers.{i}.self_attn" for i in range(NUM_LAYERS)]
+    return [SimpleNamespace(layer_names=names, kv_cache_spec=spec)]
+
+
+def _table(blocks_per_row: list[list[int]]) -> torch.Tensor:
+    table = torch.full((len(blocks_per_row), WIDTH), -1, dtype=torch.int32)
+    for row, blocks in enumerate(blocks_per_row):
+        if blocks:
+            table[row, : len(blocks)] = torch.tensor(blocks, dtype=torch.int32)
+    return table
+
+
+def _slots(blocks: list[int], positions: list[int]) -> list[int]:
+    return [blocks[p // BLOCK_SIZE] * BLOCK_SIZE + p % BLOCK_SIZE for p in positions]
+
+
+def _prefill_step(tokens, blocks, start, length, padded, segmented):
+    """Inputs of one stock prefill step of one request."""
+    from vllm_neuron.vllm.worker.neuron_forward_adapter import (
+        build_attention_metadata,
+    )
+
+    positions = torch.zeros(padded, dtype=torch.int32)
+    positions[:length] = torch.arange(start, start + length, dtype=torch.int32)
+    slot_mapping = torch.zeros(padded, dtype=torch.int64)
+    slot_mapping[:length] = torch.tensor(
+        _slots(blocks, list(range(start, start + length)))
+    )
+    input_ids = torch.zeros(padded, dtype=torch.int32)
+    input_ids[:length] = tokens[start : start + length]
+    metadata = build_attention_metadata(
+        _groups(),
+        [_table([blocks])],
+        slot_mapping,
+        max_query_len=padded,
+        decode_token_threshold=1,
+        cached_seq_len=torch.tensor([[start]], dtype=torch.int32),
+        kv_segment_size=KV_SEGMENT if segmented else 0,
+    )
+    return input_ids, positions, metadata, torch.tensor([length - 1])
+
+
+def _decode_step(token, blocks, position):
+    from vllm_neuron.vllm.worker.neuron_forward_adapter import (
+        build_attention_metadata,
+    )
+
+    metadata = build_attention_metadata(
+        _groups(),
+        [_table([blocks])],
+        torch.tensor(_slots(blocks, [position]), dtype=torch.int64),
+        max_query_len=1,
+        decode_token_threshold=1,
+    )
+    return (
+        torch.tensor([token], dtype=torch.int32),
+        torch.tensor([position], dtype=torch.int32),
+        metadata,
+        torch.tensor([0]),
+    )
+
+
+def _mixed_step(tokens_b, token_a):
+    """Inputs of the mixed step: B's second chunk and A's decode row (B=2)."""
+    from vllm_neuron.vllm.worker.neuron_forward_adapter import (
+        build_mixed_attention_metadata,
+    )
+
+    num_decode_rows = 2
+    start = CHUNK
+    width = CHUNK + num_decode_rows
+    positions = torch.zeros(width, dtype=torch.int32)
+    positions[:CHUNK2_LEN] = torch.arange(start, start + CHUNK2_LEN)
+    positions[CHUNK] = PROMPT_A
+    input_ids = torch.zeros(width, dtype=torch.int32)
+    input_ids[:CHUNK2_LEN] = tokens_b[start : start + CHUNK2_LEN]
+    input_ids[CHUNK] = token_a
+    chunk_slots = torch.zeros(CHUNK, dtype=torch.int64)
+    chunk_slots[:CHUNK2_LEN] = torch.tensor(
+        _slots(BLOCKS_B, list(range(start, start + CHUNK2_LEN)))
+    )
+    decode_slots = torch.zeros(num_decode_rows, dtype=torch.int64)
+    decode_slots[0] = _slots(BLOCKS_A, [PROMPT_A])[0]
+    metadata = build_mixed_attention_metadata(
+        _groups(),
+        num_chunk_tokens=CHUNK,
+        chunk_block_tables=[_table([BLOCKS_B])],
+        chunk_slot_mappings=[chunk_slots],
+        cached_seq_len=torch.tensor([[start]], dtype=torch.int32),
+        kv_segment_size=KV_SEGMENT,
+        decode_block_tables=[_table([BLOCKS_A, []])],
+        decode_slot_mappings=[decode_slots],
+    )
+    sampling_positions = torch.tensor([CHUNK2_LEN - 1, CHUNK, CHUNK + 1])
+    return input_ids, positions, metadata, sampling_positions
+
+
+def _run(executor, *args):
+    executor.dispatch(*args)
+    return executor.collect(timeout=900)
+
+
+@pytest.mark.timeout(1800)
+def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint):
+    from vllm_neuron import envs
+    from vllm_neuron.utils.executor import MPExecutor
+
+    if not envs.VLLM_NEURON_CPU_MODE:
+        pytest.skip("runs the CPU fallback paths (VLLM_NEURON_CPU_MODE=1)")
+
+    torch.manual_seed(1)
+    tokens_a = torch.randint(1, 512, (PROMPT_A,), dtype=torch.int32)
+    tokens_b = torch.randint(1, 512, (PROMPT_B,), dtype=torch.int32)
+    token_a = 77  # A's sampled token, the input of its decode step
+
+    executor = MPExecutor(
+        world_size=WORLD_SIZE,
+        model_load=partial(_Harness, tiny_checkpoint),
+        device="cpu",
+    )
+    # Shared cache state: A fully prefilled (single-shot), B's first chunk.
+    _run(executor, "run", *_prefill_step(tokens_a, BLOCKS_A, 0, PROMPT_A, 128, False))
+    _run(executor, "run", *_prefill_step(tokens_b, BLOCKS_B, 0, CHUNK, CHUNK, True))
+    _run(executor, "save")
+
+    # Reference: a segmented prefill step of B's second chunk, then a decode step of A.
+    ref_chunk = _run(
+        executor,
+        "run",
+        *_prefill_step(tokens_b, BLOCKS_B, CHUNK, CHUNK2_LEN, CHUNK, True),
+    )
+    ref_decode = _run(executor, "run", *_decode_step(token_a, BLOCKS_A, PROMPT_A))
+    ref_caches = _run(executor, "caches")
+
+    # Mixed: both in one step, from the same cache state.
+    _run(executor, "restore")
+    mixed = _run(executor, "run", *_mixed_step(tokens_b, token_a))
+    mixed_caches = _run(executor, "caches")
+
+    for rank in range(WORLD_SIZE):
+        assert torch.equal(mixed[rank], mixed[0]), f"rank {rank} logits differ"
+    got_chunk, got_decode = mixed[0][0].float(), mixed[0][1].float()
+    want_chunk, want_decode = ref_chunk[0][0].float(), ref_decode[0][0].float()
+    # The two arms run the same math with different matmul shapes and a
+    # different TP collective (all-reduce versus reduce-scatter), so BF16
+    # rounding can differ slightly. The greedy token must not.
+    torch.testing.assert_close(got_chunk, want_chunk, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(got_decode, want_decode, atol=3e-2, rtol=3e-2)
+    assert int(got_chunk.argmax()) == int(want_chunk.argmax())
+    assert int(got_decode.argmax()) == int(want_decode.argmax())
+
+    # Every written KV row matches. Block 0 is the null block that pads write.
+    for rank in range(WORLD_SIZE):
+        for name, (k_ref, v_ref) in ref_caches[rank].items():
+            k_mix, v_mix = mixed_caches[rank][name]
+            torch.testing.assert_close(
+                k_mix[1:].float(), k_ref[1:].float(), atol=3e-2, rtol=3e-2
+            )
+            torch.testing.assert_close(
+                v_mix[1:].float(), v_ref[1:].float(), atol=3e-2, rtol=3e-2
+            )

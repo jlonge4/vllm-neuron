@@ -76,6 +76,7 @@ from .neuron_forward_adapter import (
     NeuronSplitSamplerAdapter,
     _reinterpret_uint32_as_int32,
     build_attention_metadata,
+    build_mixed_attention_metadata,
 )
 from .neuron_input_build import (
     NULL_BLOCK_ID,
@@ -84,12 +85,14 @@ from .neuron_input_build import (
     build_kernel_block_rows,
     build_lora_adapter_ids,
     build_logit_mask,
+    build_mixed_step_inputs,
     build_token_bitmask,
     build_prefill_linear_idx,
     build_slot_mapping,
     build_swa_kernel_block_rows,
     compute_swa_num_blocks,
     gather_block_rows_raw,
+    split_mixed_rows,
 )
 from .neuron_request_state import (
     NO_LOGPROBS,
@@ -720,6 +723,11 @@ class NeuronModelRunnerV2:
         self.decode_row_capacity = max(self.num_seqs_buckets)
         segment_buckets = self.neuron_config.kv_segment_size_buckets
         self.kv_segment_size = segment_buckets[0] if segment_buckets else 0
+        # Mixed batching: one prefill chunk next to the decode rows in one graph
+        # (see _prepare_mixed_model_input). Empty when the flag is off.
+        self.mixed_chunk_buckets: list[int] = list(
+            self.neuron_config.mixed_chunk_buckets or []
+        )
         # The KV block sizes of the attention layers that the segmented NKI
         # kernel computes. Empty when the torch fallback computes each
         # segmented prefill. initialize_kv_cache sets the final value.
@@ -2010,6 +2018,20 @@ class NeuronModelRunnerV2:
                 neuron_cfg_dict.get("decode_context_length_buckets")
             )
         )
+        if neuron_cfg_dict.get("mixed_batching", False):
+            from vllm_neuron.utils.bucket_utils import resolve_mixed_chunk_buckets
+
+            if segment_buckets is None:
+                raise ValueError(
+                    "mixed_batching runs its prefill chunk through segmented "
+                    "prefill. Set kv_segment_size_buckets in neuron_config, for "
+                    "example [1024]."
+                )
+            neuron_cfg_dict["mixed_chunk_buckets"] = resolve_mixed_chunk_buckets(
+                neuron_cfg_dict.get("mixed_chunk_buckets"),
+                self.vllm_config.scheduler_config.long_prefill_token_threshold,
+                self.vllm_config.cache_config.block_size,
+            )
         return NeuronConfig.from_dict(neuron_cfg_dict)
 
     def _resolve_decode_context_length_buckets(self, buckets) -> list[int] | None:
@@ -3902,6 +3924,10 @@ class NeuronModelRunnerV2:
         if model_input.jump_forward_tokens is not None:
             kwargs["jump_forward_tokens"] = model_input.jump_forward_tokens
             kwargs["jump_forward_num_tokens"] = model_input.jump_forward_num_tokens
+        # The decode token rows of a mixed step, only for a mixed step, so the
+        # prefill and decode graphs keep their exact adapter call.
+        if model_input.mixed_decode_row_to_slot is not None:
+            kwargs["mixed_decode_row_to_slot"] = model_input.mixed_decode_row_to_slot
         # Multimodal operands, only when the step has them, so a text model
         # keeps its exact adapter call.
         for name in (
@@ -3938,6 +3964,21 @@ class NeuronModelRunnerV2:
             A mapping from every KV-cache layer name to the metadata of its
             group.
         """
+        if model_input.mixed_num_chunk_tokens:
+            return build_mixed_attention_metadata(
+                self._kv_cache_config.kv_cache_groups,
+                num_chunk_tokens=model_input.mixed_num_chunk_tokens,
+                chunk_block_tables=model_input.mixed_chunk_block_tables,
+                chunk_slot_mappings=model_input.mixed_chunk_slot_mappings,
+                cached_seq_len=torch.tensor(
+                    [[model_input.cached_seq_len]],
+                    dtype=torch.int32,
+                    device=model_input.positions.device,
+                ),
+                kv_segment_size=model_input.kv_segment_size,
+                decode_block_tables=model_input.block_tables,
+                decode_slot_mappings=model_input.mixed_decode_slot_mappings,
+            )
         if model_input.is_prefill:
             max_query_len = model_input.padded_num_tokens
             decode_token_threshold = 1
@@ -4160,6 +4201,12 @@ class NeuronModelRunnerV2:
             if model_input.kv_segment_size:
                 bucket_name += f"_kv{model_input.kv_segment_size}"
             return bucket_name
+        if model_input.mixed_num_chunk_tokens:
+            from vllm_neuron.vllm.core.scheduler import mixed_bucket_name
+
+            return mixed_bucket_name(
+                model_input.mixed_num_chunk_tokens, model_input.padded_num_reqs
+            )
         if model_input.jf_width:
             return f"jf_decode_b{model_input.padded_num_reqs}_s{model_input.jf_width}"
         bucket_name = f"decode_b{model_input.padded_num_reqs}"
@@ -5161,6 +5208,11 @@ class NeuronModelRunnerV2:
         """
         if self._speculator is None:
             padded = getattr(scheduler_output, "num_scheduled_tokens_padded", None)
+            if self.mixed_chunk_buckets and padded and 1 in padded.values():
+                # A mixed step: its decode rows read the sampled carry on the
+                # device, as the decode graph does, so no host join is needed.
+                # A mixed step has decode rows by definition (one-token rows).
+                return False
             return not padded or max(padded.values()) > 1
         for new_req in scheduler_output.scheduled_new_reqs:
             prefill_token_ids = new_req.prefill_token_ids
@@ -6745,6 +6797,21 @@ class NeuronModelRunnerV2:
                 "builds no jump-forward graph: max_jump_forward_tokens is 0 or "
                 "asynchronous scheduling is on."
             )
+        if self.mixed_chunk_buckets:
+            chunk_row = split_mixed_rows(
+                num_computed, prefill_lens_active, padded_token_counts
+            )
+            if chunk_row is not None:
+                return self._prepare_mixed_model_input(
+                    scheduler_output,
+                    idx_mapping_np=idx_mapping_np,
+                    num_computed=num_computed,
+                    query_lens=query_lens,
+                    prefill_lens_active=prefill_lens_active,
+                    padded_token_counts=padded_token_counts,
+                    chunk_row=chunk_row,
+                    num_forced=num_forced,
+                )
         # Standard prefill uses a multi-token bucket. In DI, the first decode
         # invocation processes the final prompt token, so a single-token input
         # is handled by the decode graph.
@@ -6952,6 +7019,251 @@ class NeuronModelRunnerV2:
         return dc_replace(
             model_input, logit_mask=torch.from_numpy(logit_mask).to(self.device)
         )
+
+    def _prepare_mixed_model_input(
+        self,
+        scheduler_output,
+        *,
+        idx_mapping_np: np.ndarray,
+        num_computed: np.ndarray,
+        query_lens: np.ndarray,
+        prefill_lens_active: np.ndarray,
+        padded_token_counts: np.ndarray,
+        chunk_row: int,
+        num_forced: np.ndarray,
+    ) -> NeuronModelInput:
+        """Select the mixed bucket of one step and build its model input.
+
+        A mixed step holds one prefill chunk (``chunk_row``) and one token for
+        each other active row. The chunk width C is the mixed chunk bucket the
+        scheduler padded it to, B the decode row bucket of the other rows, and
+        the context bucket comes from the longest decode row. Each of the
+        three must be a compiled value, so a step never compiles at serve time.
+
+        Raises:
+            RuntimeError: If the step carries operands a mixed graph does not
+                take, the chunk starts inside a KV block, or a bucket is not
+                compiled.
+        """
+        if self._spec_width or bool(num_forced.any()):
+            raise RuntimeError(
+                "A mixed step does not take speculative or jump-forward tokens."
+            )
+        if getattr(scheduler_output, "_grammar_bitmask", None) is not None:
+            raise RuntimeError("A mixed step does not take a grammar bitmask.")
+        if not self.kv_segment_size:
+            raise RuntimeError(
+                "A mixed step needs segmented prefill; kv_segment_size_buckets is unset."
+            )
+        chunk_bucket = int(padded_token_counts[chunk_row])
+        if chunk_bucket not in self.mixed_chunk_buckets:
+            raise RuntimeError(
+                f"Mixed chunk width {chunk_bucket} is not a compiled mixed chunk "
+                f"bucket {self.mixed_chunk_buckets}."
+            )
+        start = int(num_computed[chunk_row])
+        inside = [b for b in self.block_sizes if start % b]
+        if inside:
+            raise RuntimeError(
+                f"Mixed prefill chunk starts at token {start}, inside a "
+                f"{inside[0]}-token KV block. The segmented attention kernel "
+                "would read the chunk from the wrong block."
+            )
+        decode_rows = np.array(
+            [r for r in range(idx_mapping_np.shape[0]) if r != chunk_row]
+        )
+        decode_bucket = self._select_bucket(
+            int(decode_rows.shape[0]), self.num_seqs_buckets, "mixed decode rows"
+        )
+        decode_ctx_bucket = self._select_decode_ctx_bucket(
+            int(num_computed[decode_rows].max())
+        )
+        return self._assemble_mixed_model_input(
+            idx_mapping_np=idx_mapping_np,
+            num_computed=num_computed,
+            query_lens=query_lens,
+            prefill_lens_active=prefill_lens_active,
+            chunk_row=chunk_row,
+            chunk_bucket=chunk_bucket,
+            decode_bucket=decode_bucket,
+            decode_ctx_bucket=decode_ctx_bucket,
+            stage=True,
+        )
+
+    def _assemble_mixed_model_input(
+        self,
+        *,
+        idx_mapping_np: np.ndarray,
+        num_computed: np.ndarray,
+        query_lens: np.ndarray,
+        prefill_lens_active: np.ndarray,
+        chunk_row: int,
+        chunk_bucket: int,
+        decode_bucket: int,
+        decode_ctx_bucket: int | None,
+        device: torch.device | None = None,
+        stage: bool = False,
+    ) -> NeuronModelInput:
+        """Upload the operands of one mixed step (see build_mixed_step_inputs).
+
+        Real steps and the synthetic warmup input share this path, as the
+        prefill and decode graphs share ``_assemble_model_input``. Operand keys
+        start with ``mixed`` so the persistent step buffers of a mixed graph are
+        separate from those of the prefill and decode graphs.
+        """
+        rs = self.request_state
+        device = self.device if device is None else device
+        if stage:
+            self._stage_step += 1
+        host = build_mixed_step_inputs(
+            rs,
+            idx_mapping_np,
+            num_computed,
+            query_lens,
+            prefill_lens_active,
+            chunk_row=chunk_row,
+            chunk_bucket=chunk_bucket,
+            decode_bucket=decode_bucket,
+            decode_ctx_num_blocks=[
+                self._decode_ctx_num_blocks(g, decode_ctx_bucket)
+                for g in range(len(self.block_sizes))
+            ],
+            max_model_len=self.max_model_len,
+        )
+
+        def up(arr, *key):
+            return self._upload_operand(("mixed", *key), arr, device, stage)
+
+        slot_mappings = [
+            np.concatenate([chunk, decode])
+            for chunk, decode in zip(
+                host.chunk_slot_mappings, host.decode_slot_mappings, strict=True
+            )
+        ]
+        uploaded_slot_mappings = tuple(
+            up(m, "slot_mappings", g) for g, m in enumerate(slot_mappings)
+        )
+        return NeuronModelInput(
+            positions=up(host.positions, "positions"),
+            block_tables=[
+                up(t, "decode_block_table", g)
+                for g, t in enumerate(host.decode_block_tables)
+            ],
+            slot_mapping=uploaded_slot_mappings[self._primary_attention_group()],
+            sampling_positions=up(host.sampling_positions, "sampling_positions"),
+            row_to_slot=up(host.row_to_slot, "row_to_slot"),
+            input_valid_mask=up(host.input_valid_mask, "input_valid_mask"),
+            slot_active_row=up(host.slot_active_row, "slot_active_row"),
+            query_len_by_slot=up(host.query_len_by_slot, "query_len_by_slot"),
+            prefill_len=up(rs.prefill_len.astype(np.int32), "prefill_len"),
+            idx_mapping_np=np.asarray(idx_mapping_np),
+            sample_position_ids=host.sample_position_ids,
+            is_prefill=False,
+            num_active=int(np.asarray(idx_mapping_np).shape[0]),
+            padded_num_tokens=chunk_bucket + decode_bucket,
+            padded_num_reqs=decode_bucket,
+            padded_sample_rows=decode_bucket + 1,
+            valid_rows=host.valid_rows,
+            cached_seq_len=host.cached_seq_len,
+            kv_segment_size=self.kv_segment_size,
+            linear_idx=up(host.linear_idx, "linear_idx"),
+            slot_mappings=uploaded_slot_mappings,
+            swa_kv_pos_offsets=(None,) * len(self.block_sizes),
+            mixed_num_chunk_tokens=chunk_bucket,
+            mixed_chunk_block_tables=tuple(
+                up(t, "chunk_block_table", g)
+                for g, t in enumerate(host.chunk_block_tables)
+            ),
+            mixed_chunk_slot_mappings=tuple(
+                up(m, "chunk_slot_mapping", g)
+                for g, m in enumerate(host.chunk_slot_mappings)
+            ),
+            mixed_decode_slot_mappings=tuple(
+                up(m, "decode_slot_mapping", g)
+                for g, m in enumerate(host.decode_slot_mappings)
+            ),
+            mixed_decode_row_to_slot=up(host.decode_row_to_slot, "decode_row_to_slot"),
+        )
+
+    def _build_mixed_synthetic_inputs(
+        self,
+        chunk_bucket: int,
+        batch_size: int,
+        ctx_bucket: int | None = None,
+        device: torch.device | None = None,
+    ) -> NeuronModelInput:
+        """Build a synthetic input for one mixed graph shape.
+
+        The chunk runs in slot 0 at prior 0 and the decode rows in the next
+        slots, each with its own synthetic block row. A request state has
+        ``max_num_reqs`` slots, so a full decode bucket next to the chunk has
+        pad rows; the graph shape is the same.
+        """
+        if self.neuron_config.decode_context_length_buckets is None:
+            ctx_bucket = None
+        num_decode = max(1, min(batch_size, self.max_num_reqs - 1))
+        idx_mapping_np = np.arange(1 + num_decode, dtype=np.int32)
+        num_computed = np.zeros(1 + num_decode, dtype=np.int64)
+        num_computed[1:] = 1
+        query_lens = np.ones(1 + num_decode, dtype=np.int64)
+        query_lens[0] = chunk_bucket
+        prefill_lens_active = np.zeros(1 + num_decode, dtype=np.int64)
+        prefill_lens_active[0] = chunk_bucket
+        num_kv_blocks = (
+            self._kv_cache_config.num_blocks
+            if self._kv_cache_config is not None
+            else None
+        )
+        with self.request_state.synthetic_block_rows(idx_mapping_np, num_kv_blocks):
+            return self._assemble_mixed_model_input(
+                idx_mapping_np=idx_mapping_np,
+                num_computed=num_computed,
+                query_lens=query_lens,
+                prefill_lens_active=prefill_lens_active,
+                chunk_row=0,
+                chunk_bucket=chunk_bucket,
+                decode_bucket=batch_size,
+                decode_ctx_bucket=ctx_bucket,
+                device=device,
+            )
+
+    def warmup_mixed(
+        self, chunk_bucket: int, batch_size: int, ctx_bucket: int | None = None
+    ) -> None:
+        """Compile one mixed graph via the synthetic mixed input."""
+        if chunk_bucket not in self.mixed_chunk_buckets:
+            raise ValueError(
+                f"mixed chunk bucket {chunk_bucket} is not configured; expected one "
+                f"of {self.mixed_chunk_buckets}"
+            )
+        self._validate_decode_bucket(batch_size)
+        with scoped_compiler_args(self.resolve_graph_compiler_args("decode")):
+            self._warmup(
+                self._build_mixed_synthetic_inputs(
+                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket
+                )
+            )
+
+    def extract_mixed_graphs(
+        self,
+        chunk_bucket: int,
+        batch_size: int,
+        ctx_bucket: int | None = None,
+        device: torch.device | None = None,
+    ) -> None:
+        """Capture one mixed graph in the current process."""
+        logger.info(
+            "Capturing mixed graph for: chunk=%s, batch_size=%s, ctx=%s",
+            chunk_bucket,
+            batch_size,
+            ctx_bucket,
+        )
+        with scoped_compiler_args(self.resolve_graph_compiler_args("decode")):
+            self._capture_model_input(
+                self._build_mixed_synthetic_inputs(
+                    chunk_bucket, batch_size, ctx_bucket=ctx_bucket, device=device
+                )
+            )
 
     def _select_decode_ctx_bucket(self, max_num_computed: int) -> int | None:
         """Pick the decode context-length bucket for one decode step.
