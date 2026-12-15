@@ -41,6 +41,8 @@ from vllm_neuron.snapshot.runner_hook import (
     SnapshotRunnerHook,
     check_v2_capture_config,
 )
+from vllm_neuron.utils.bucket_utils import mixed_decode_buckets
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import model_forward_context
 from vllm_neuron.vllm.kv_connector import neuron_offloading_connector
 from vllm_neuron.vllm.lora.manager import NeuronLoRAManager
@@ -727,6 +729,13 @@ class NeuronModelRunnerV2:
         # (see _prepare_mixed_model_input). Empty when the flag is off.
         self.mixed_chunk_buckets: list[int] = list(
             self.neuron_config.mixed_chunk_buckets or []
+        )
+        # Decode row buckets of the mixed graphs: the C + B rows must divide by
+        # the LNC degree (see mixed_decode_buckets).
+        self.mixed_decode_buckets: list[int] = (
+            mixed_decode_buckets(self.num_seqs_buckets, get_logical_nc_config())
+            if self.mixed_chunk_buckets
+            else []
         )
         # The KV block sizes of the attention layers that the segmented NKI
         # kernel computes. Empty when the torch fallback computes each
@@ -7073,7 +7082,7 @@ class NeuronModelRunnerV2:
             [r for r in range(idx_mapping_np.shape[0]) if r != chunk_row]
         )
         decode_bucket = self._select_bucket(
-            int(decode_rows.shape[0]), self.num_seqs_buckets, "mixed decode rows"
+            int(decode_rows.shape[0]), self.mixed_decode_buckets, "mixed decode rows"
         )
         decode_ctx_bucket = self._select_decode_ctx_bucket(
             int(num_computed[decode_rows].max())

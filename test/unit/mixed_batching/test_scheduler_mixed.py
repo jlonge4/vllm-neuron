@@ -449,3 +449,27 @@ def test_flag_off_matches_base_commit(model_dir, variant, max_num_batched_tokens
     assert traces[0] == traces[1]
     # The workload chunks a prompt and stalls decodes behind it.
     assert any(len(rows) == 1 and rows[0][4] for rows, _, _, _ in traces[1])
+
+
+def test_mixed_decode_buckets_follow_the_lnc_degree(model_dir, monkeypatch):
+    # The nkilib CTE MLP splits the C + B rows across the cores of a logical
+    # core, so at LNC2 a mixed graph needs an even decode row bucket.
+    from vllm_neuron.utils.bucket_utils import mixed_decode_buckets
+
+    assert mixed_decode_buckets([1, 2, 4, 8], 1) == [1, 2, 4, 8]
+    assert mixed_decode_buckets([1, 2, 4, 8], 2) == [2, 4, 8]
+    with pytest.raises(ValueError, match="multiple of 2"):
+        mixed_decode_buckets([1], 2)
+
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+    scheduler = _make_scheduler(model_dir, mixed=True)
+    assert scheduler.mixed_decode_buckets == [2, 4, 8]
+    for request in (_make_request("1", 600, 4), _make_request("2", 64, 4)):
+        scheduler.requests[request.request_id] = request
+    output = _forged_output([("1", 512)], [("2", 64)], {"1": 88, "2": 1})
+    scheduler._apply_padding_and_log_stats(output)
+    # One decode row pads to the b2 graph; the per-request padding is unchanged.
+    assert output.num_scheduled_tokens_padded == {"1": 512, "2": 1}
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "1")
+    assert _make_scheduler(model_dir, mixed=True).mixed_decode_buckets == [1, 2, 4, 8]
+    assert _make_scheduler(model_dir, mixed=False).mixed_decode_buckets == []

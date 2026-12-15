@@ -98,8 +98,11 @@ This is the C=512 command with these two changes:
 ### Startup checks for the mixed arms
 
 - The log shows `Extracting N mixed compile targets` and
-  `Warming up mixed (chunk=C, batch=B, seq=S)` for every
-  B in {1, 2, 4, 8} and S in {2048, 4096}. That makes 8 mixed graphs per C.
+  `Warming up mixed (chunk=C, batch=B, seq=S)` for every mixed decode
+  bucket B and S in {2048, 4096}. At LNC2 the mixed decode buckets are the
+  even `num_seqs_buckets` values (2, 4, 8), because the nkilib CTE MLP splits
+  the C + B rows across the 2 cores. That makes 6 mixed graphs per C at LNC2
+  and 8 at LNC1. One decode row next to a chunk runs in the B=2 graph.
 - No graph compiles after startup. During the bench, grep the server log for
   new compile lines. A compile while serving means a missed bucket, and every
   request stalls for minutes.

@@ -32,10 +32,12 @@ from vllm_neuron.utils.bucket_utils import (
     get_default_kv_segment_size_buckets,
     get_default_num_seqs_buckets,
     get_max_num_batched_tokens,
+    mixed_decode_buckets,
     resolve_mixed_chunk_buckets,
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -352,6 +354,12 @@ class NeuronScheduler(Scheduler):
             if self.mixed_batching
             else []
         )
+        # Decode row buckets of the mixed graphs (see mixed_decode_buckets).
+        self.mixed_decode_buckets: list[int] = (
+            mixed_decode_buckets(self.num_seqs_buckets, get_logical_nc_config())
+            if self.mixed_batching
+            else []
+        )
         if self.mixed_batching:
             logger.info(
                 "Mixed batching on: chunk buckets %s; a prompt that arrives while "
@@ -370,7 +378,7 @@ class NeuronScheduler(Scheduler):
             bucket_name = f"decode_b{bucket_size}"
             NUM_SEQS_PADDING.labels(model_name=self.model_name, bucket_name=bucket_name)
         for chunk_bucket in self.mixed_chunk_buckets:
-            for bucket_size in self.num_seqs_buckets:
+            for bucket_size in self.mixed_decode_buckets:
                 NUM_BATCHED_TOKENS_PADDING.labels(
                     model_name=self.model_name,
                     bucket_name=mixed_bucket_name(chunk_bucket, bucket_size),
@@ -1946,7 +1954,8 @@ class NeuronScheduler(Scheduler):
         )
         if mixed_step:
             mixed_decode_bucket = get_bucket_for_count(
-                len(scheduler_output.num_scheduled_tokens) - 1, self.num_seqs_buckets
+                len(scheduler_output.num_scheduled_tokens) - 1,
+                self.mixed_decode_buckets,
             )
 
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():

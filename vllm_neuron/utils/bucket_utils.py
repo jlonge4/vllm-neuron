@@ -806,6 +806,41 @@ def resolve_mixed_chunk_buckets(
     return buckets
 
 
+def mixed_decode_buckets(num_seqs_buckets: list[int], lnc: int) -> list[int]:
+    """Return the decode row buckets a mixed graph can use at one LNC degree.
+
+    A mixed step runs the MLP once over all ``C + B`` rows. At more than 96
+    rows nkilib takes its CTE MLP kernel, which shards the rows across the
+    ``lnc`` cores of a logical core and asserts that the row count divides by
+    ``lnc``. ``C`` is a multiple of 128, so ``C + B`` divides when ``B`` does.
+    A step with fewer decode rows than the smallest kept bucket pads up to it.
+
+    Args:
+        num_seqs_buckets: The ascending decode row buckets.
+        lnc: The logical NeuronCore degree (1 or 2).
+
+    Returns:
+        The buckets in ``num_seqs_buckets`` that are multiples of ``lnc``.
+
+    Raises:
+        ValueError: If no bucket is a multiple of ``lnc``.
+
+    Example:
+        >>> mixed_decode_buckets([1, 2, 4, 8], 2)
+        [2, 4, 8]
+        >>> mixed_decode_buckets([1, 2, 4, 8], 1)
+        [1, 2, 4, 8]
+    """
+    buckets = [b for b in num_seqs_buckets if b % lnc == 0]
+    if not buckets:
+        raise ValueError(
+            f"mixed_batching at LNC{lnc} needs a num_seqs_buckets value that is a "
+            f"multiple of {lnc} (the MLP kernel splits the C + B rows across the "
+            f"{lnc} cores); got {list(num_seqs_buckets)}."
+        )
+    return buckets
+
+
 # =============================================================================
 # Other Utils
 # =============================================================================

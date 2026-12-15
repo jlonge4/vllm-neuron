@@ -2469,8 +2469,12 @@ class NeuronWorker(WorkerBase):
         chunk_buckets = getattr(self.model_runner, "mixed_chunk_buckets", None)
         if not chunk_buckets:
             return []
+        decode_buckets = set(self.model_runner.mixed_decode_buckets)
         return [
-            (c, b, s) for c in chunk_buckets for b, s in self._decode_compile_targets()
+            (c, b, s)
+            for c in chunk_buckets
+            for b, s in self._decode_compile_targets()
+            if b in decode_buckets
         ]
 
     def _build_mixed_trace_jobs(
