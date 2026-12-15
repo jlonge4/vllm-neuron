@@ -270,24 +270,29 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint):
         model_load=partial(_Harness, tiny_checkpoint),
         device="cpu",
     )
-    # Shared cache state: A fully prefilled (single-shot), B's first chunk.
-    _run(executor, "run", *_prefill_step(tokens_a, BLOCKS_A, 0, PROMPT_A, 128, False))
-    _run(executor, "run", *_prefill_step(tokens_b, BLOCKS_B, 0, CHUNK, CHUNK, True))
-    _run(executor, "save")
+    try:
+        # Shared cache state: A fully prefilled (single-shot), B's first chunk.
+        _run(
+            executor, "run", *_prefill_step(tokens_a, BLOCKS_A, 0, PROMPT_A, 128, False)
+        )
+        _run(executor, "run", *_prefill_step(tokens_b, BLOCKS_B, 0, CHUNK, CHUNK, True))
+        _run(executor, "save")
 
-    # Reference: a segmented prefill step of B's second chunk, then a decode step of A.
-    ref_chunk = _run(
-        executor,
-        "run",
-        *_prefill_step(tokens_b, BLOCKS_B, CHUNK, CHUNK2_LEN, CHUNK, True),
-    )
-    ref_decode = _run(executor, "run", *_decode_step(token_a, BLOCKS_A, PROMPT_A))
-    ref_caches = _run(executor, "caches")
+        # Reference: a segmented prefill step of B's second chunk, then a decode step of A.
+        ref_chunk = _run(
+            executor,
+            "run",
+            *_prefill_step(tokens_b, BLOCKS_B, CHUNK, CHUNK2_LEN, CHUNK, True),
+        )
+        ref_decode = _run(executor, "run", *_decode_step(token_a, BLOCKS_A, PROMPT_A))
+        ref_caches = _run(executor, "caches")
 
-    # Mixed: both in one step, from the same cache state.
-    _run(executor, "restore")
-    mixed = _run(executor, "run", *_mixed_step(tokens_b, token_a))
-    mixed_caches = _run(executor, "caches")
+        # Mixed: both in one step, from the same cache state.
+        _run(executor, "restore")
+        mixed = _run(executor, "run", *_mixed_step(tokens_b, token_a))
+        mixed_caches = _run(executor, "caches")
+    finally:
+        executor.shutdown()
 
     for rank in range(WORLD_SIZE):
         assert torch.equal(mixed[rank], mixed[0]), f"rank {rank} logits differ"
