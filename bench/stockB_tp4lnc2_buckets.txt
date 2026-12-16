@@ -1,0 +1,2 @@
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="prefill_s512"} 118.0
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="prefill_s1024"} 472.0

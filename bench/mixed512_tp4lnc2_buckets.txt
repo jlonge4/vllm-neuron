@@ -1,0 +1,7 @@
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="prefill_s512"} 0.0
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="prefill_s1024"} 14.0
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="prefill_s2048"} 0.0
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="prefill_s4096"} 13.0
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="mixed_c512_b2"} 184.0
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="mixed_c512_b4"} 201.0
+vllm_neuron:num_batched_tokens_padding_count{bucket_name="mixed_c512_b8"} 558.0
