@@ -90,3 +90,11 @@ def test_gather_zeroes_past_cached_len():
     out = gather_paged_prior(kc, torch.tensor([[1, 2]]), 64, torch.tensor([[40]]))
     assert out.shape == (NKV, 64, D)
     assert out[:, :40].eq(1).all() and out[:, 40:].eq(0).all()
+
+
+def test_gather_pads_a_prior_bucket_wider_than_the_table():
+    # The last default prior bucket rounds max_model_len up past the table.
+    kc = torch.ones(4, NKV, BS, D)
+    out = gather_paged_prior(kc, torch.tensor([[1, 2]]), 128, torch.tensor([[50]]))
+    assert out.shape == (NKV, 128, D)
+    assert out[:, :50].eq(1).all() and out[:, 50:].eq(0).all()

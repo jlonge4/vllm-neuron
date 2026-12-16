@@ -22,6 +22,12 @@ rows, attention and MLP gather and reduce-scatter, as a stock prefill does).
 The chunk_only shape pads both decode rows (no live decode row next to the
 chunk); it checks the chunk logits and the cache only.
 
+cached_prefix_flash is cached_prefix with prefill_prefix_flash: the mixed
+chunk runs prefix_flash_attention over the gathered prefix at prior bucket
+PRIOR_BUCKET, and the reference stays the stock segmented prefill step. It
+runs with the split and sp variants (mixed_shared_projections does not take
+prefix flash).
+
 Run with (Linux x86_64, Neuron packages installed, no device needed):
     VLLM_NEURON_CPU_MODE=1 pytest \
         test/unit/mixed_batching/test_cpu_llama_mixed_step.py -v
@@ -57,6 +63,7 @@ BLOCKS_B = list(range(3, 13))
 PROMPT_A = 40
 PROMPT_B = 300
 CHUNK2_LEN = 100  # tokens 128..227 of B, padded to CHUNK
+PRIOR_BUCKET = 256  # prefix flash prior bucket of the 128-token prefix
 
 
 def _tiny_llama_config():
@@ -225,13 +232,23 @@ def _decode_step(token, blocks, position):
     )
 
 
-def _mixed_step(tokens_b, token_a, start, length, kv_segment_size, with_decode=True):
+def _mixed_step(
+    tokens_b,
+    token_a,
+    start,
+    length,
+    kv_segment_size,
+    with_decode=True,
+    prefix_flash=False,
+):
     """Inputs of a mixed step: one chunk of B and A's decode row (B=2 rows).
 
     ``with_decode`` False pads both decode rows (a chunk-only mixed step).
 
     ``start`` is the chunk's prior; ``kv_segment_size`` 0 runs the chunk as a
-    first segment (flash attention), nonzero as segmented prefill.
+    first segment (flash attention), nonzero as segmented prefill, or with
+    ``prefix_flash`` as prefix flash attention at prior bucket
+    ``kv_segment_size``.
     """
     from vllm_neuron.vllm.worker.neuron_forward_adapter import (
         build_mixed_attention_metadata,
@@ -262,6 +279,7 @@ def _mixed_step(tokens_b, token_a, start, length, kv_segment_size, with_decode=T
         kv_segment_size=kv_segment_size,
         decode_block_tables=[_table([BLOCKS_A if with_decode else [], []])],
         decode_slot_mappings=[decode_slots],
+        prefix_flash=prefix_flash,
     )
     sampling_positions = torch.tensor([length - 1, CHUNK, CHUNK + 1])
     return input_ids, positions, metadata, sampling_positions
@@ -283,6 +301,8 @@ def _run(executor, *args):
         # B's first chunk (no cached prefix): flash attention, as a stock
         # prefill bucket runs it.
         "first_segment",
+        # cached_prefix with the mixed chunk on prefix flash attention.
+        "cached_prefix_flash",
     ],
 )
 def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, shape):
@@ -291,12 +311,14 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, s
 
     if not envs.VLLM_NEURON_CPU_MODE:
         pytest.skip("runs the CPU fallback paths (VLLM_NEURON_CPU_MODE=1)")
+    if case == "cached_prefix_flash" and variant == "shared":
+        pytest.skip("mixed_shared_projections does not take prefill_prefix_flash")
 
     torch.manual_seed(1)
     tokens_a = torch.randint(1, 512, (PROMPT_A,), dtype=torch.int32)
     tokens_b = torch.randint(1, 512, (PROMPT_B,), dtype=torch.int32)
     token_a = 77  # A's sampled token, the input of its decode step
-    if case == "cached_prefix":
+    if case in ("cached_prefix", "cached_prefix_flash"):
         start, length, segmented = CHUNK, CHUNK2_LEN, True
     else:
         start, length, segmented = 0, CHUNK2_LEN, False
@@ -312,7 +334,7 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, s
         _run(
             executor, "run", *_prefill_step(tokens_a, BLOCKS_A, 0, PROMPT_A, 128, False)
         )
-        if case == "cached_prefix":
+        if segmented:
             _run(
                 executor,
                 "run",
@@ -335,6 +357,11 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, s
 
         # Mixed: both in one step, from the same cache state.
         _run(executor, "restore")
+        prefix_flash = case == "cached_prefix_flash"
+        if prefix_flash:
+            kv_segment_size = PRIOR_BUCKET
+        else:
+            kv_segment_size = KV_SEGMENT if segmented else 0
         mixed = _run(
             executor,
             "run",
@@ -343,8 +370,9 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, s
                 token_a,
                 start,
                 length,
-                KV_SEGMENT if segmented else 0,
+                kv_segment_size,
                 with_decode,
+                prefix_flash=prefix_flash,
             ),
         )
         mixed_caches = _run(executor, "caches")
