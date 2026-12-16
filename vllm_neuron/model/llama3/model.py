@@ -220,6 +220,16 @@ class LlamaRMSNorm(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
+        # Decode (few rows): view each row as [h/128, 128] so the norm uses 128
+        # partitions instead of one partition per token. Same math as below.
+        n, h = hidden_states.shape[0], hidden_states.shape[-1]
+        if hidden_states.dim() == 2 and n <= 32 and h % 128 == 0:
+            g = h // 128
+            x = hidden_states.to(torch.float32).reshape(n * g, 128)
+            ss = (x * x).sum(-1).reshape(n, g).sum(-1, keepdim=True)
+            r = torch.rsqrt(ss / h + self.variance_epsilon)
+            y = x.reshape(n, g, 128) * r.unsqueeze(-1)
+            return (self.weight.reshape(g, 128) * y).to(input_dtype).reshape(n, h)
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
