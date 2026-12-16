@@ -16,7 +16,7 @@ bench CPU share, with the share-busy gate.
   40 graphs. KV cap fraction 0.42.
 - **mixed C=1024**: same code with 1024-token chunks (the 1024/512 pick). 44 graphs.
 
-Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-prompt logprob parity): **pending**.
+Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-prompt logprob parity): **leak 62/62 and 63/63 valid probes bit-identical; GSM8K n=250 mixed C=1024 0.732 vs vanilla 0.740 (inside the 95% interval 0.686 to 0.794); long-prompt logprob parity not run yet**.
 
 ## 8192 / 1024
 
@@ -54,3 +54,18 @@ Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-pro
 | 1024/512/c128 | vanilla (stock A) | 27283.9 / 28554.8 / 28856.9 | 25.78 | 23.0 | 2138.8 | 1631.7 |  |
 | 1024/512/c128 | stock + D5b | 25327.1 / 26542.3 / 26846.7 | 23.92 | 21.4 | 2067.2 | 1758.2 | +7.8% |
 | 1024/512/c128 | mixed C=1024 | 26064.5 / 26390.5 / 27775.5 | 16.70 | 60.4 | 62.3 | 1882.7 | +15.4% |
+
+## Readings
+
+- 1024/512: mixed C=1024 beats vanilla by 7 to 15% tok/s and cuts max ITL from 0.8 to 2.1 s to 62 ms. Against
+  stock + D5b (same decode kernels, no mixing) it is +3.0% at c16, -1.4% at c32, +6.5% at c64, +7.1% at c128,
+  so most of the c16/c32 tok/s gain is D5b; the ITL tail gain is all mixing.
+- 8192/1024: D5b alone gives +6 to +12%. Mixed C=4096 loses tok/s at c >= 4 (c32: 579 vs 747). It cuts
+  TTFT p50 at c16/c32 and max ITL from 6 to 13 s to about 680 ms.
+- Why C=4096 loses (2-layer vs 4-layer TTFT slopes, ms per layer): prefill-only 4096 6.2; mixed first chunk
+  C=4096 at B=8 6.95, at B=31 7.35 (decode rows add about 37 ms per step at 32 layers); mixed continuation
+  chunk (C=4096 after a 4096 prefix, Fix 2 prefix flash) about 27. The continuation's prefix attention is
+  about 50x its FLOP time; that is the first fix. The decode-row cost (usmith issue 40) is second.
+- The mixed step is one NEFF per (chunk, decode rows, context, prior), but its chunk and decode-row
+  attention run as two kernels in sequence with separate QKV / o_proj weight reads. A single varlen
+  attention pass over chunk and decode rows is the planned kernel work.
