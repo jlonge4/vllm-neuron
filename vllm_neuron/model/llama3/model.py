@@ -428,6 +428,7 @@ class LlamaAttention(nn.Module):
             config.neuron_config.attention_dp_size if config.neuron_config else 1
         )
         # Mixed steps: share qkv_proj / K/V write / o_proj over all C + B rows.
+        self.mixed_sequence_parallel = _mixed_sequence_parallel_on(config)
         self.mixed_shared_projections = bool(
             config.neuron_config and config.neuron_config.mixed_shared_projections
         )
@@ -605,6 +606,17 @@ class LlamaAttention(nn.Module):
         layer_name = f"layers.{self.layer_idx}.self_attn"
         if "mixed_num_chunk_tokens" in attn_metadata[layer_name]:
             # Mixed step: one prefill chunk and decode rows, all on every rank.
+            if self.mixed_sequence_parallel and self.world_size > 1:
+                # >>> PARALLELISM: SP gather (tp_group): (C + B)/TP -> C + B <<<
+                hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+                return self.forward_mixed(
+                    hidden_states,
+                    positions,
+                    position_embeddings,
+                    attn_metadata,
+                    adapter_ids,
+                    sequence_parallel=True,
+                )
             if self.mixed_shared_projections:
                 return self.forward_mixed_shared(
                     hidden_states, positions, position_embeddings, attn_metadata
@@ -655,6 +667,7 @@ class LlamaAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
         adapter_ids: torch.Tensor | None = None,
+        sequence_parallel: bool = False,
     ) -> torch.Tensor:
         """Mixed step: one prefill chunk and B decode rows, split by rows.
 
@@ -677,9 +690,14 @@ class LlamaAttention(nn.Module):
             position_embeddings: ``(cos, sin)``, each ``[C + B, Dh]``.
             attn_metadata: Mixed metadata (``build_mixed_attention_metadata``).
             adapter_ids: Must be None; LoRA is not supported in a mixed step.
+            sequence_parallel: Reduce-scatter the output to ``(C + B) / TP``
+                rows per rank instead of all-reducing it (the caller gathered
+                the input).
 
         Returns:
-            ``[C + B, H]`` attention output, all-reduced over the TP group.
+            ``[C + B, H]`` attention output all-reduced over the TP group, or
+            this rank's ``[(C + B) / TP, H]`` rows of it when
+            ``sequence_parallel``.
         """
         if adapter_ids is not None:
             raise NotImplementedError("LoRA is not supported in a mixed step")
@@ -715,6 +733,9 @@ class LlamaAttention(nn.Module):
         output = torch.cat(
             [chunk_out, decode_out.reshape(-1, chunk_out.shape[-1])], dim=0
         )
+        if sequence_parallel:
+            # >>> PARALLELISM: one reduce-scatter for both parts, back to SP <<<
+            return self.tp_group.reduce_scatter(output, dim=0).contiguous()
         # >>> PARALLELISM: one all-reduce for both parts <<<
         self.attn_tp_group.all_reduce(output)
         return output
@@ -1589,6 +1610,17 @@ def _dp_transition(
     return target_group.all_gather(x, dim=dim)
 
 
+def _mixed_sequence_parallel_on(config) -> bool:
+    """Whether mixed steps run sequence parallel (``mixed_sequence_parallel``)."""
+    nc = getattr(config, "neuron_config", None)
+    return bool(nc is not None and getattr(nc, "mixed_sequence_parallel", False))
+
+
+def _is_mixed_step(attn_metadata) -> bool:
+    """Whether the step is a mixed step (one prefill chunk next to decode rows)."""
+    return "mixed_num_chunk_tokens" in attn_metadata["layers.0.self_attn"]
+
+
 class LlamaDecoderLayer(nn.Module):
     """Single transformer decoder layer.
 
@@ -1629,6 +1661,7 @@ class LlamaDecoderLayer(nn.Module):
             else QuantScheme.NONE
         )
         self.rms_norm_eps = config.rms_norm_eps
+        self.mixed_sequence_parallel = _mixed_sequence_parallel_on(config)
 
         self.layer_idx = layer_idx
 
@@ -1665,6 +1698,12 @@ class LlamaDecoderLayer(nn.Module):
         adapter_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         is_decode = self._is_decode(attn_metadata)
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        if self.mixed_sequence_parallel and _is_mixed_step(attn_metadata):
+            # A sequence-parallel mixed step uses the prefill layer layout:
+            # norms and residual adds on this rank's rows, attention and MLP
+            # gather and reduce-scatter.
+            is_decode = False
 
         if not is_decode:
             return self._forward_prefill(
@@ -1675,7 +1714,6 @@ class LlamaDecoderLayer(nn.Module):
                 adapter_ids,
             )
 
-        layer_name = f"layers.{self.layer_idx}.self_attn"
         if (
             self._mlp_scheme is QuantScheme.NONE
             and self.attn_dp == 1
@@ -1938,9 +1976,17 @@ class LlamaModel(nn.Module):
             "decode_token_threshold"
         ]
         is_prefill = max_query_len > decode_token_threshold
+        # >>> PARALLELISM: a sequence-parallel mixed step takes the prefill SP
+        # layout: scatter after the embedding, gather after the last norm. <<<
+        mixed_sp = (
+            self.world_size > 1
+            and _mixed_sequence_parallel_on(self.config)
+            and _is_mixed_step(attn_metadata)
+        )
+        sp = is_prefill or mixed_sp
 
         # >>> PARALLELISM: Embedding DP — gather input_ids (tiny, just token IDs) <<<
-        if not is_prefill and self.embedding_dp_size > 1:
+        if not sp and self.embedding_dp_size > 1:
             input_ids = self.embedding_dp_group.all_gather(input_ids, dim=0)
 
         # >>> PARALLELISM: VocabDimShardedEmbedding handles SP internally <<<
@@ -1953,13 +1999,11 @@ class LlamaModel(nn.Module):
         emb_rank = rank
         if rank is not None and self.embedding_dp_size > 1:
             emb_rank = self.embedding_tp_group.rank_in_group_tensor.to(rank.dtype)
-        hidden_states = self.embed_tokens(
-            input_ids, scatter_tokens=is_prefill, rank=emb_rank
-        )
+        hidden_states = self.embed_tokens(input_ids, scatter_tokens=sp, rank=emb_rank)
         # Decode: embedding output at emb_dp gathered state
 
         # >>> PARALLELISM: Transition emb_dp → mlp_dp for decoder layers <<<
-        if not is_prefill:
+        if not sp:
             hidden_states = _dp_transition(
                 hidden_states, self.embedding_dp_group, self.mlp_dp_group
             )
@@ -2000,7 +2044,7 @@ class LlamaModel(nn.Module):
         hidden_states = self.norm(hidden_states)
 
         # >>> PARALLELISM: SP - all-gather to reconstruct full sequence <<<
-        if is_prefill and self.world_size > 1:
+        if sp and self.world_size > 1:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
             # TODO: make Eagle3 drafter accept SP-partitioned aux states to avoid this all-gather
             aux_hidden_states = [

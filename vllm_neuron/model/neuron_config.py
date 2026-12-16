@@ -231,6 +231,11 @@ class NeuronConfig:
     # qkv_proj, one paged K/V write, then the chunk attention and the decode
     # attention core, then one o_proj. Off keeps the split path (each part runs
     # its own projections).
+    # Mixed steps run sequence parallel, as a stock prefill does: the residual
+    # adds and RMSNorms run on (C + B) / TP rows per rank, attention and the MLP
+    # all-gather their input and reduce-scatter their output. Off keeps every
+    # rank on all C + B rows with one all-reduce per block.
+    mixed_sequence_parallel: bool = False
     mixed_shared_projections: bool = False
 
     @classmethod
@@ -323,6 +328,7 @@ class NeuronConfig:
             mixed_chunk_buckets=config_dict.get("mixed_chunk_buckets"),
             mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
             mixed_shared_projections=config_dict.get("mixed_shared_projections", False),
+            mixed_sequence_parallel=config_dict.get("mixed_sequence_parallel", False),
         )
 
     def __post_init__(self):
@@ -382,6 +388,21 @@ class NeuronConfig:
             raise TypeError(
                 "mixed_segmented_variants must be a boolean, got "
                 f"{self.mixed_segmented_variants!r}"
+            )
+        if not isinstance(self.mixed_sequence_parallel, bool):
+            raise TypeError(
+                "mixed_sequence_parallel must be a boolean, got "
+                f"{self.mixed_sequence_parallel!r}"
+            )
+        if self.mixed_sequence_parallel and not self.mixed_batching:
+            raise ValueError(
+                "mixed_sequence_parallel is set but mixed_batching is off. Set "
+                "mixed_batching to true, or remove mixed_sequence_parallel."
+            )
+        if self.mixed_sequence_parallel and self.mixed_shared_projections:
+            raise ValueError(
+                "mixed_sequence_parallel and mixed_shared_projections cannot both be "
+                "set yet: the shared-projection path still all-reduces."
             )
         if not isinstance(self.mixed_shared_projections, bool):
             raise TypeError(

@@ -15,9 +15,12 @@ From that cache state the reference arm runs the chunk as a stock prefill
 step, then A's next token as a stock decode step. The mixed arm runs both in
 one mixed step: rows [chunk 128 | decode 2], one decode row padded. The
 logits of the chunk's last token and of A's decode row, and every written
-KV row, must match. Each case runs with the split mixed path and with
+KV row, must match. Each case runs with the split mixed path, with
 mixed_shared_projections (one qkv_proj, one K/V write and one o_proj for all
-rows).
+rows), and with mixed_sequence_parallel (norms and residual adds on the rank's
+rows, attention and MLP gather and reduce-scatter, as a stock prefill does).
+The chunk_only shape pads both decode rows (no live decode row next to the
+chunk); it checks the chunk logits and the cache only.
 
 Run with (Linux x86_64, Neuron packages installed, no device needed):
     VLLM_NEURON_CPU_MODE=1 pytest \
@@ -94,7 +97,7 @@ def tiny_checkpoint(tmp_path_factory):
 class _Harness(torch.nn.Module):
     """One rank's Llama with its own KV caches and a cache snapshot."""
 
-    def __init__(self, checkpoint_path: str, shared: bool = False):
+    def __init__(self, checkpoint_path: str, variant: str = "split"):
         super().__init__()
         from transformers import AutoConfig
 
@@ -105,8 +108,9 @@ class _Harness(torch.nn.Module):
         hf_config.torch_dtype = torch.bfloat16
         neuron_config = NeuronConfig(
             on_device_sampling_config=None,
-            mixed_batching=shared,
-            mixed_shared_projections=shared,
+            mixed_batching=variant != "split",
+            mixed_shared_projections=variant == "shared",
+            mixed_sequence_parallel=variant == "sp",
         )
         self.model = LlamaForCausalLM.from_configs(hf_config, neuron_config)
         self.model.load_weights(checkpoint_path, torch.device("cpu"), None)
@@ -221,8 +225,10 @@ def _decode_step(token, blocks, position):
     )
 
 
-def _mixed_step(tokens_b, token_a, start, length, kv_segment_size):
+def _mixed_step(tokens_b, token_a, start, length, kv_segment_size, with_decode=True):
     """Inputs of a mixed step: one chunk of B and A's decode row (B=2 rows).
+
+    ``with_decode`` False pads both decode rows (a chunk-only mixed step).
 
     ``start`` is the chunk's prior; ``kv_segment_size`` 0 runs the chunk as a
     first segment (flash attention), nonzero as segmented prefill.
@@ -235,16 +241,18 @@ def _mixed_step(tokens_b, token_a, start, length, kv_segment_size):
     width = CHUNK + num_decode_rows
     positions = torch.zeros(width, dtype=torch.int32)
     positions[:length] = torch.arange(start, start + length)
-    positions[CHUNK] = PROMPT_A
     input_ids = torch.zeros(width, dtype=torch.int32)
     input_ids[:length] = tokens_b[start : start + length]
-    input_ids[CHUNK] = token_a
+    if with_decode:
+        positions[CHUNK] = PROMPT_A
+        input_ids[CHUNK] = token_a
     chunk_slots = torch.zeros(CHUNK, dtype=torch.int64)
     chunk_slots[:length] = torch.tensor(
         _slots(BLOCKS_B, list(range(start, start + length)))
     )
     decode_slots = torch.zeros(num_decode_rows, dtype=torch.int64)
-    decode_slots[0] = _slots(BLOCKS_A, [PROMPT_A])[0]
+    if with_decode:
+        decode_slots[0] = _slots(BLOCKS_A, [PROMPT_A])[0]
     metadata = build_mixed_attention_metadata(
         _groups(),
         num_chunk_tokens=CHUNK,
@@ -252,7 +260,7 @@ def _mixed_step(tokens_b, token_a, start, length, kv_segment_size):
         chunk_slot_mappings=[chunk_slots],
         cached_seq_len=torch.tensor([[start]], dtype=torch.int32),
         kv_segment_size=kv_segment_size,
-        decode_block_tables=[_table([BLOCKS_A, []])],
+        decode_block_tables=[_table([BLOCKS_A if with_decode else [], []])],
         decode_slot_mappings=[decode_slots],
     )
     sampling_positions = torch.tensor([length - 1, CHUNK, CHUNK + 1])
@@ -265,7 +273,8 @@ def _run(executor, *args):
 
 
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("shared", [False, True], ids=["split", "shared"])
+@pytest.mark.parametrize("variant", ["split", "shared", "sp"])
+@pytest.mark.parametrize("shape", ["chunk_and_decode", "chunk_only"])
 @pytest.mark.parametrize(
     "case",
     [
@@ -276,7 +285,7 @@ def _run(executor, *args):
         "first_segment",
     ],
 )
-def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, shared):
+def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, shape):
     from vllm_neuron import envs
     from vllm_neuron.utils.executor import MPExecutor
 
@@ -294,7 +303,7 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, shared):
 
     executor = MPExecutor(
         world_size=WORLD_SIZE,
-        model_load=partial(_Harness, tiny_checkpoint, shared),
+        model_load=partial(_Harness, tiny_checkpoint, variant),
         device="cpu",
     )
     try:
@@ -317,7 +326,11 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, shared):
             "run",
             *_prefill_step(tokens_b, BLOCKS_B, start, length, CHUNK, segmented),
         )
-        ref_decode = _run(executor, "run", *_decode_step(token_a, BLOCKS_A, PROMPT_A))
+        with_decode = shape == "chunk_and_decode"
+        if with_decode:
+            ref_decode = _run(
+                executor, "run", *_decode_step(token_a, BLOCKS_A, PROMPT_A)
+            )
         ref_caches = _run(executor, "caches")
 
         # Mixed: both in one step, from the same cache state.
@@ -326,7 +339,12 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, shared):
             executor,
             "run",
             *_mixed_step(
-                tokens_b, token_a, start, length, KV_SEGMENT if segmented else 0
+                tokens_b,
+                token_a,
+                start,
+                length,
+                KV_SEGMENT if segmented else 0,
+                with_decode,
             ),
         )
         mixed_caches = _run(executor, "caches")
@@ -335,15 +353,17 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, shared):
 
     for rank in range(WORLD_SIZE):
         assert torch.equal(mixed[rank], mixed[0]), f"rank {rank} logits differ"
-    got_chunk, got_decode = mixed[0][0].float(), mixed[0][1].float()
-    want_chunk, want_decode = ref_chunk[0][0].float(), ref_decode[0][0].float()
+    got_chunk = mixed[0][0].float()
+    want_chunk = ref_chunk[0][0].float()
     # The two arms run the same math with different matmul shapes and a
     # different TP collective (all-reduce versus reduce-scatter), so BF16
     # rounding can differ slightly. The greedy token must not.
     torch.testing.assert_close(got_chunk, want_chunk, atol=3e-2, rtol=3e-2)
-    torch.testing.assert_close(got_decode, want_decode, atol=3e-2, rtol=3e-2)
     assert int(got_chunk.argmax()) == int(want_chunk.argmax())
-    assert int(got_decode.argmax()) == int(want_decode.argmax())
+    if with_decode:
+        got_decode, want_decode = mixed[0][1].float(), ref_decode[0][0].float()
+        torch.testing.assert_close(got_decode, want_decode, atol=3e-2, rtol=3e-2)
+        assert int(got_decode.argmax()) == int(want_decode.argmax())
 
     # Every written KV row matches. Block 0 is the null block that pads write.
     for rank in range(WORLD_SIZE):

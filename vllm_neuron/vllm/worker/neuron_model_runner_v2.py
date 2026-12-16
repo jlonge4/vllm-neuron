@@ -733,7 +733,15 @@ class NeuronModelRunnerV2:
         # Decode row buckets of the mixed graphs: the C + B rows must divide by
         # the LNC degree (see mixed_decode_buckets).
         self.mixed_decode_buckets: list[int] = (
-            mixed_decode_buckets(self.num_seqs_buckets, get_logical_nc_config())
+            mixed_decode_buckets(
+                self.num_seqs_buckets,
+                get_logical_nc_config(),
+                sp_degree=(
+                    self.vllm_config.parallel_config.tensor_parallel_size
+                    if self.neuron_config.mixed_sequence_parallel
+                    else 1
+                ),
+            )
             if self.mixed_chunk_buckets
             else []
         )

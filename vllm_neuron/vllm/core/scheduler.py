@@ -362,7 +362,15 @@ class NeuronScheduler(Scheduler):
         )
         # Decode row buckets of the mixed graphs (see mixed_decode_buckets).
         self.mixed_decode_buckets: list[int] = (
-            mixed_decode_buckets(self.num_seqs_buckets, get_logical_nc_config())
+            mixed_decode_buckets(
+                self.num_seqs_buckets,
+                get_logical_nc_config(),
+                sp_degree=(
+                    vllm_config.parallel_config.tensor_parallel_size
+                    if cfg.mixed_sequence_parallel
+                    else 1
+                ),
+            )
             if self.mixed_batching
             else []
         )

@@ -9,6 +9,7 @@ compiled model execution :
 """
 
 import logging
+import math
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -806,18 +807,23 @@ def resolve_mixed_chunk_buckets(
     return buckets
 
 
-def mixed_decode_buckets(num_seqs_buckets: list[int], lnc: int) -> list[int]:
+def mixed_decode_buckets(
+    num_seqs_buckets: list[int], lnc: int, sp_degree: int = 1
+) -> list[int]:
     """Return the decode row buckets a mixed graph can use at one LNC degree.
 
     A mixed step runs the MLP once over all ``C + B`` rows. At more than 96
     rows nkilib takes its CTE MLP kernel, which shards the rows across the
     ``lnc`` cores of a logical core and asserts that the row count divides by
     ``lnc``. ``C`` is a multiple of 128, so ``C + B`` divides when ``B`` does.
+    A sequence-parallel mixed step (``sp_degree`` = TP) also splits the rows
+    evenly across the TP ranks, so ``B`` must be a multiple of both.
     A step with fewer decode rows than the smallest kept bucket pads up to it.
 
     Args:
         num_seqs_buckets: The ascending decode row buckets.
         lnc: The logical NeuronCore degree (1 or 2).
+        sp_degree: The TP degree for a sequence-parallel mixed step, else 1.
 
     Returns:
         The buckets in ``num_seqs_buckets`` that are multiples of ``lnc``.
@@ -830,13 +836,17 @@ def mixed_decode_buckets(num_seqs_buckets: list[int], lnc: int) -> list[int]:
         [2, 4, 8]
         >>> mixed_decode_buckets([1, 2, 4, 8], 1)
         [1, 2, 4, 8]
+        >>> mixed_decode_buckets([1, 2, 4, 8], 2, sp_degree=4)
+        [4, 8]
     """
-    buckets = [b for b in num_seqs_buckets if b % lnc == 0]
+    multiple = math.lcm(lnc, sp_degree)
+    buckets = [b for b in num_seqs_buckets if b % multiple == 0]
     if not buckets:
         raise ValueError(
-            f"mixed_batching at LNC{lnc} needs a num_seqs_buckets value that is a "
-            f"multiple of {lnc} (the MLP kernel splits the C + B rows across the "
-            f"{lnc} cores); got {list(num_seqs_buckets)}."
+            f"mixed_batching at LNC{lnc} (sequence-parallel degree {sp_degree}) needs a "
+            f"num_seqs_buckets value that is a multiple of {multiple} (the MLP kernel "
+            f"splits the C + B rows across the {lnc} cores, and a sequence-parallel "
+            f"step splits them across the ranks); got {list(num_seqs_buckets)}."
         )
     return buckets
 
