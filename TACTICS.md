@@ -121,3 +121,41 @@ c x M for its first token, against about c x P / 8 for stock (8 prompts of 1024 
 mixed TTFT p90 is predicted to be worse than stock under the opening burst at c >= 32 on the 1024 shape.
 
 Order from the review: T4, T5 and T6, then T11 (added), T7, T2v, T9 (2 and 4 layers), T8, T9 at 32 layers, T10, then D5c, the MLP tile edge and T3 last. D5f moved to a separate branch (d5f-tkg-dma).
+
+## NEFF and instruction tables, 2 layers (from compile-cache NEFFs and existing profiles)
+
+Static counts come from the NEFF debug tables (per-engine instruction streams) and the
+engine DMA lists. Executed counts and HBM bytes come from the rank-0 device profile,
+summed over both physical cores. HBM bytes are the sums of the per-instruction
+hbm_read_bytes and hbm_write_bytes for one step. Model: Hermes-3-Llama-3.1-8B (same shapes
+as Llama-3.1-8B), TP4 LNC2.
+
+### Fix 1 (kept), mixed_c1024_b4
+
+| metric | before (a757) | after (471b) |
+|---|---|---|
+| NEFF size | 2.87 MB | 2.02 MB |
+| static instructions | 136991 | 102238 |
+| PE / Vector / Scalar / GpSimd / Sync | 90180 / 15841 / 8256 / 5236 / 17478 | 80770 / 7092 / 4257 / 3009 / 7110 |
+| static DMA blocks / descriptors | 1952 / 6140 | 510 / 2010 |
+| executed instructions per step | 107173 | 103060 |
+| executed Tensor / Vector / Scalar / GpSimd / Sync | 80883 / 7903 / 5051 / 3934 / 9402 | 80836 / 7152 / 4316 / 3098 / 7658 |
+| HBM read / write per step | 15.16 / 14.41 GB | 0.93 / 0.19 GB |
+| device time | 48.3 ms | 5.10 ms |
+
+The prefill and decode NEFFs do not change with Fix 1. Prefill c1024 executes 80.5k
+instructions and reads 0.78 GB and writes 0.087 GB. Decode b4 executes 47.4k
+instructions and reads 0.50 GB and writes 0.002 GB.
+
+### D5b (kept), decode_b4, both context buckets
+
+| metric | bucket A before (77fe) | after (37d3) | bucket B before (091c) | after (8482) |
+|---|---|---|---|---|
+| NEFF size | 0.98 MB | 1.01 MB | 0.99 MB | 0.98 MB |
+| static instructions | 44765 | 50159 | 45886 | 47940 |
+| PE / Vector / Scalar / GpSimd / Sync | 37613 / 3134 / 1449 / 1741 / 828 | 42542 / 3428 / 1538 / 1821 / 830 | 38706 / 3136 / 1453 / 1765 / 826 | 40369 / 3453 / 1497 / 1790 / 831 |
+| static DMA descriptors | 396 | 398 | 396 | 398 |
+| HLO MACs | 1.00 G | 1.10 G | 1.04 G | 1.04 G |
+
+The before and after NEFFs are paired by their input shapes. D5b has no device profile,
+so its executed counts and HBM bytes were not captured.
