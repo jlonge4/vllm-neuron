@@ -2737,6 +2737,14 @@ class NeuronWorker(WorkerBase):
                 else:
                     kv_seg_size_for_bucket = kv_seg_size
                 targets[(bucket_size, kv_seg_size_for_bucket)] = None
+        # A first-segment prefill step runs the full-prefill graph of its
+        # bucket (see NeuronConfig.prefill_first_segment_flash).
+        first_segment_flash = getattr(
+            self.model_runner, "first_segment_flash_enabled", None
+        )
+        if first_segment_flash is not None and first_segment_flash() is True:
+            for bucket_size in num_batched_tokens_buckets:
+                targets[(bucket_size, 0)] = None
         return list(targets)
 
     def _extract_graphs(

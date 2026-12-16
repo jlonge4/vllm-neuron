@@ -237,6 +237,13 @@ class NeuronConfig:
     # rank on all C + B rows with one all-reduce per block.
     mixed_sequence_parallel: bool = False
     mixed_shared_projections: bool = False
+    # With segmented prefill on, also compile a full-prefill graph
+    # (kv_segment_size 0, flash attention) for each prefill bucket, and run a
+    # prefill step with no cached prefix (a first segment) on it. The
+    # segmented graph stays for chunks after a cached prefix. This is the rule
+    # a mixed step uses for its chunk. Off by default: one more graph per
+    # prefill bucket.
+    prefill_first_segment_flash: bool = False
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -329,6 +336,9 @@ class NeuronConfig:
             mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
             mixed_shared_projections=config_dict.get("mixed_shared_projections", False),
             mixed_sequence_parallel=config_dict.get("mixed_sequence_parallel", False),
+            prefill_first_segment_flash=config_dict.get(
+                "prefill_first_segment_flash", False
+            ),
         )
 
     def __post_init__(self):
@@ -413,6 +423,11 @@ class NeuronConfig:
             raise ValueError(
                 "mixed_shared_projections is set but mixed_batching is off. Set "
                 "mixed_batching to true, or remove mixed_shared_projections."
+            )
+        if not isinstance(self.prefill_first_segment_flash, bool):
+            raise TypeError(
+                "prefill_first_segment_flash must be a boolean, got "
+                f"{self.prefill_first_segment_flash!r}"
             )
         if self.mixed_chunk_buckets is not None:
             if not self.mixed_batching:

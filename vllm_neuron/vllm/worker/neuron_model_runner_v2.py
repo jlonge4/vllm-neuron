@@ -6207,6 +6207,8 @@ class NeuronModelRunnerV2:
                 f"{config.num_batched_tokens_buckets}"
             )
         segment_buckets = config.kv_segment_size_buckets or [0]
+        if self.first_segment_flash_enabled():
+            segment_buckets = [0, *segment_buckets]
         if kv_segment_size not in segment_buckets:
             raise ValueError(
                 f"KV segment size {kv_segment_size} is not configured; expected one of "
@@ -6220,6 +6222,37 @@ class NeuronModelRunnerV2:
                 f"decode batch bucket {batch_size} is not configured; expected one of "
                 f"{buckets}"
             )
+
+    def first_segment_flash_enabled(self) -> bool:
+        """Whether a first-segment prefill step runs the full-prefill graph.
+
+        Needs segmented prefill (otherwise every prefill is full prefill) and
+        no cross-DP collectives: DP ranks then pick the graph each on their
+        own, so ranks with and without a cached prefix would dispatch
+        different graphs.
+        """
+        return bool(
+            getattr(self.neuron_config, "prefill_first_segment_flash", False)
+            and self.kv_segment_size
+            and not self._dp_collectives_active()
+        )
+
+    def prefill_segment_size(self, num_computed: int) -> int:
+        """The KV segment size of a prefill step whose row starts at ``num_computed``.
+
+        The same rule as the chunk of a mixed step: segmented prefill only
+        after a cached prefix, flash attention (0) for a first segment, when
+        ``prefill_first_segment_flash`` is on.
+
+        Args:
+            num_computed: The prompt tokens before this step's chunk.
+
+        Returns:
+            ``self.kv_segment_size``, or 0 for a first segment with the flag on.
+        """
+        if num_computed == 0 and self.first_segment_flash_enabled():
+            return 0
+        return self.kv_segment_size
 
     def _dp_collectives_active(self) -> bool:
         """Whether cross-DP collectives fire inside this deployment's graphs.
@@ -6897,7 +6930,7 @@ class NeuronModelRunnerV2:
                 "total_num_scheduled_tokens",
             )
             row_bucket = 1
-            kv_segment_size = self.kv_segment_size
+            kv_segment_size = self.prefill_segment_size(int(num_computed[0]))
             # V2 adds a resumed request to scheduled_new_reqs. A new prefill row
             # thus starts at a prefix-cache or KV-connector hit.
             self._check_segmented_prefill_start(
