@@ -2735,10 +2735,14 @@ class NeuronPlatform(Platform):
                 "neuron_config.mixed_batching needs --long-prefill-token-threshold "
                 "set to the mixed chunk size C (a multiple of 128)."
             )
-        if chunk % 128:
+        # Only a chunk after a cached prefix runs the segmented kernel, whose Q
+        # tile is 128. Without segmented variants every mixed chunk is a first
+        # segment (flash attention, any length).
+        if chunk % 128 and neuron_config.get("mixed_segmented_variants", True):
             raise ValueError(
                 f"The mixed chunk size (long_prefill_token_threshold={chunk}) must "
-                "be a multiple of 128, the segmented prefill tile."
+                "be a multiple of 128, the segmented prefill tile, unless "
+                "mixed_segmented_variants is false."
             )
         block_size = vllm_config.cache_config.block_size
         if block_size and chunk % block_size:
