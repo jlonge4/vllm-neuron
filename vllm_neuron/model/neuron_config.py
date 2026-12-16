@@ -222,6 +222,11 @@ class NeuronConfig:
     # largest equals long_prefill_token_threshold. None with mixed_batching on
     # gives [long_prefill_token_threshold].
     mixed_chunk_buckets: list[int] | None = None
+    # Compile the mixed graphs for a chunk after a cached prefix (segmented
+    # prefill) as well as for a first-segment chunk. False compiles only the
+    # first-segment graphs; a chunk after a cached prefix then runs as a stock
+    # chunked-prefill step with the decodes held back for that step.
+    mixed_segmented_variants: bool = True
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -311,6 +316,7 @@ class NeuronConfig:
             ),
             mixed_batching=config_dict.get("mixed_batching", False),
             mixed_chunk_buckets=config_dict.get("mixed_chunk_buckets"),
+            mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
         )
 
     def __post_init__(self):
@@ -365,6 +371,11 @@ class NeuronConfig:
         if not isinstance(self.mixed_batching, bool):
             raise TypeError(
                 f"mixed_batching must be a boolean, got {self.mixed_batching!r}"
+            )
+        if not isinstance(self.mixed_segmented_variants, bool):
+            raise TypeError(
+                "mixed_segmented_variants must be a boolean, got "
+                f"{self.mixed_segmented_variants!r}"
             )
         if self.mixed_chunk_buckets is not None:
             if not self.mixed_batching:

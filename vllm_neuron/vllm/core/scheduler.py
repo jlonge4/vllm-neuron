@@ -346,6 +346,11 @@ class NeuronScheduler(Scheduler):
         # Mixed batching: one prefill chunk of up to C tokens shares a step with
         # the running decodes. Off by default, and then nothing below changes.
         self.mixed_batching: bool = cfg.mixed_batching
+        # Without segmented mixed graphs, a chunk after a cached prefix runs
+        # as a stock chunked-prefill step (decodes held back for that step).
+        self.mixed_continues_prefill: bool = (
+            cfg.mixed_batching and cfg.mixed_segmented_variants
+        )
         self.mixed_chunk_buckets: list[int] = (
             resolve_mixed_chunk_buckets(
                 cfg.mixed_chunk_buckets,
@@ -2233,7 +2238,7 @@ class NeuronScheduler(Scheduler):
         )
         running_holdback: list[Request] = []
         max_num_running_reqs_override: int | None = None
-        if self.has_prefill_in_running and not self.mixed_batching:
+        if self.has_prefill_in_running and not self.mixed_continues_prefill:
             # 3.1 Ongoing prefill segments in running queue - hide decode requests
             running_holdback = [
                 req for req in self.running if not self._is_prefill_request(req)

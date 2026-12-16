@@ -276,6 +276,38 @@ def test_prompt_next_to_decodes_runs_in_mixed_steps(model_dir, scheduler_cls):
         assert total == num_tokens + len(decode)
 
 
+def test_cached_prefix_chunk_falls_back_without_segmented_variants(
+    model_dir, scheduler_cls
+):
+    """mixed_segmented_variants off: only a first chunk shares a step.
+
+    The first chunk of p9 runs next to the decodes. Its later chunks have a
+    cached prefix, so they run as stock chunked-prefill steps with the decodes
+    held back, and the decodes resume after the prompt.
+    """
+    scheduler = _make_scheduler(
+        model_dir,
+        mixed=True,
+        scheduler_cls=scheduler_cls,
+        neuron_config={"mixed_segmented_variants": False},
+    )
+    arrivals = dict(_DECODES)
+    arrivals[_LONG_AT] = [("p9", 1500, 8)]
+    trace = _run(scheduler, arrivals, num_steps=_LONG_AT + 6)
+    long_steps = [
+        t for t in trace[_LONG_AT:] if any(r[0] == "p9" and r[4] for r in t[0])
+    ]
+    assert sum(next(r[2] for r in t[0] if r[0] == "p9") for t in long_steps) == 1500
+    first, *rest = long_steps
+    assert sorted(r[0] for r in first[0] if not r[4]) == ["d0", "d1", "d2", "d3"]
+    assert rest, "the prompt took one step"
+    for rows, _, _, _ in rest:
+        assert [r[0] for r in rows] == ["p9"]
+    # The decodes run again once the prompt is done.
+    after = trace[_LONG_AT + len(long_steps)][0]
+    assert {"d0", "d1", "d2", "d3"} <= {r[0] for r in after}
+
+
 def test_mixed_cap_is_restored_after_the_call(model_dir):
     scheduler = _make_scheduler(model_dir, mixed=True)
     arrivals = {0: [("d0", 96, 400)], 2: [("p1", 900, 4)]}
