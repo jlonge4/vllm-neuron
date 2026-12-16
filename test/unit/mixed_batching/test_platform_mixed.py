@@ -149,3 +149,28 @@ def test_mixed_batching_never_falls_back_to_v1():
     # Flag off: the V1 fallback stays allowed.
     cfg.additional_config["neuron_config"]["mixed_batching"] = False
     _raise_if_v2_only(cfg, None)
+
+
+def test_mixed_decode_row_buckets_subset():
+    from vllm_neuron.utils.bucket_utils import mixed_decode_buckets
+
+    seqs = [1, 2, 4, 8, 16, 32, 64, 128]
+    assert mixed_decode_buckets(seqs, 2) == [2, 4, 8, 16, 32, 64, 128]
+    assert mixed_decode_buckets(seqs, 2, allowed=[128, 8, 32]) == [8, 32, 128]
+    # A bucket that is not mixed-eligible (odd at LNC2) is rejected.
+    with pytest.raises(ValueError, match="not eligible"):
+        mixed_decode_buckets(seqs, 2, allowed=[1, 128])
+    # The largest eligible bucket must stay, or a full batch has no graph.
+    with pytest.raises(ValueError, match="largest"):
+        mixed_decode_buckets(seqs, 2, allowed=[8, 32])
+
+
+def test_mixed_decode_row_buckets_needs_mixed_batching():
+    from vllm_neuron.model.neuron_config import NeuronConfig
+
+    with pytest.raises(ValueError, match="mixed_batching is off"):
+        NeuronConfig.from_dict({"mixed_decode_row_buckets": [8, 128]})
+    cfg = NeuronConfig.from_dict(
+        {"mixed_batching": True, "mixed_decode_row_buckets": [8, 128]}
+    )
+    assert cfg.mixed_decode_row_buckets == [8, 128]

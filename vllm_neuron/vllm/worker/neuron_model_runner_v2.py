@@ -741,6 +741,7 @@ class NeuronModelRunnerV2:
                     if self.neuron_config.mixed_sequence_parallel
                     else 1
                 ),
+                allowed=self.neuron_config.mixed_decode_row_buckets,
             )
             if self.mixed_chunk_buckets
             else []
@@ -6257,11 +6258,12 @@ class NeuronModelRunnerV2:
     def prefix_prior_buckets(self) -> list[int]:
         """The static prior lengths of the prefix flash graphs, ascending.
 
-        ``NeuronConfig.prefix_prior_buckets`` when set, else the multiples of
-        the chunk size up to ``max_model_len - 1``: the largest mixed chunk
-        bucket with mixed batching, else the largest prefill bucket. Chunked
-        prefixes are multiples of the chunk, so each takes a bucket that it
-        fills.
+        ``NeuronConfig.prefix_prior_buckets`` when set, else the chunk size
+        times 1, 2, 4, ... up to the chunk multiple that holds
+        ``max_model_len - 1``. The chunk is the largest mixed chunk bucket with
+        mixed batching, else the largest prefill bucket. The kernel masks the
+        unused prior by the runtime prefix length, so a doubling list keeps
+        the graph count logarithmic in max_model_len at most 2x prior work.
         """
         config = self.neuron_config
         if getattr(config, "prefix_prior_buckets", None):
@@ -6269,7 +6271,14 @@ class NeuronModelRunnerV2:
         mixed_chunks = getattr(self, "mixed_chunk_buckets", None)
         chunk = max(mixed_chunks or config.num_batched_tokens_buckets)
         max_prior = max(self.max_model_len - 1, 1)
-        return [chunk * k for k in range(1, -(-max_prior // chunk) + 1)]
+        top = -(-max_prior // chunk) * chunk
+        buckets = []
+        bucket = chunk
+        while bucket < top:
+            buckets.append(bucket)
+            bucket *= 2
+        buckets.append(top)
+        return buckets
 
     def prefix_prior_bucket(self, cached: int) -> int:
         """The smallest prior bucket that holds a cached prefix of ``cached`` tokens."""

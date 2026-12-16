@@ -97,11 +97,17 @@ def test_compile_targets_add_full_prefill_graphs():
     ]
 
 
-def test_prefix_prior_buckets_default_to_chunk_multiples():
+def test_prefix_prior_buckets_default_to_doubling_chunk():
     r = _runner(True, prefix_flash=True)
-    assert NeuronModelRunnerV2.prefix_prior_buckets(r) == [1024, 2048, 3072, 4096]
+    assert NeuronModelRunnerV2.prefix_prior_buckets(r) == [1024, 2048, 4096]
+    # 9216: 5 buckets instead of 9 chunk multiples; every prefix fits one.
     r = _runner(True, prefix_flash=True, max_model_len=9216)
-    assert len(NeuronModelRunnerV2.prefix_prior_buckets(r)) == 9
+    buckets = NeuronModelRunnerV2.prefix_prior_buckets(r)
+    assert buckets == [1024, 2048, 4096, 8192, 9216]
+    assert all(
+        NeuronModelRunnerV2.prefix_prior_bucket(r, cached) >= cached
+        for cached in range(1, 9216, 32)
+    )
 
 
 @pytest.mark.parametrize(

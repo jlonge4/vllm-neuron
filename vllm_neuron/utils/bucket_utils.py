@@ -817,7 +817,10 @@ def resolve_mixed_chunk_buckets(
 
 
 def mixed_decode_buckets(
-    num_seqs_buckets: list[int], lnc: int, sp_degree: int = 1
+    num_seqs_buckets: list[int],
+    lnc: int,
+    sp_degree: int = 1,
+    allowed: list[int] | None = None,
 ) -> list[int]:
     """Return the decode row buckets a mixed graph can use at one LNC degree.
 
@@ -833,6 +836,10 @@ def mixed_decode_buckets(
         num_seqs_buckets: The ascending decode row buckets.
         lnc: The logical NeuronCore degree (1 or 2).
         sp_degree: The TP degree for a sequence-parallel mixed step, else 1.
+        allowed: ``neuron_config.mixed_decode_row_buckets``, or None. When
+            set, only these buckets get mixed graphs. Each must be a kept
+            bucket, and the largest must be the largest kept bucket so that
+            every decode row count still fits.
 
     Returns:
         The buckets in ``num_seqs_buckets`` that are multiples of ``lnc``.
@@ -847,6 +854,8 @@ def mixed_decode_buckets(
         [1, 2, 4, 8]
         >>> mixed_decode_buckets([1, 2, 4, 8], 2, sp_degree=4)
         [4, 8]
+        >>> mixed_decode_buckets([1, 2, 4, 8, 16], 2, allowed=[4, 16])
+        [4, 16]
     """
     multiple = math.lcm(lnc, sp_degree)
     buckets = [b for b in num_seqs_buckets if b % multiple == 0]
@@ -857,7 +866,22 @@ def mixed_decode_buckets(
             f"splits the C + B rows across the {lnc} cores, and a sequence-parallel "
             f"step splits them across the ranks); got {list(num_seqs_buckets)}."
         )
-    return buckets
+    if allowed is None:
+        return buckets
+    chosen = sorted(set(allowed))
+    extra = [b for b in chosen if b not in buckets]
+    if not chosen or extra:
+        raise ValueError(
+            f"mixed_decode_row_buckets {list(allowed)} must be a non-empty subset of "
+            f"the mixed-eligible decode buckets {buckets}; not eligible: {extra}."
+        )
+    if chosen[-1] != buckets[-1]:
+        raise ValueError(
+            f"The largest mixed_decode_row_buckets value ({chosen[-1]}) must be "
+            f"{buckets[-1]}, the largest eligible decode bucket, so every decode "
+            "row count fits a mixed graph."
+        )
+    return chosen
 
 
 # =============================================================================

@@ -93,12 +93,13 @@ def _runner(prefix_flash, prior_buckets=None, segmented_variants=True,
     return r
 
 
-def test_prior_buckets_default_to_mixed_chunk_multiples():
+def test_prior_buckets_default_to_doubling_mixed_chunk():
     r = _runner(True)
-    assert r.prefix_prior_buckets() == [896, 1792, 2688, 3584, 4480]
+    # 896 x 1, 2, 4, then the chunk multiple that holds 4095.
+    assert r.prefix_prior_buckets() == [896, 1792, 3584, 4480]
     # Without mixed chunks the largest prefill bucket sets the step.
     assert _runner(True, mixed_chunks=()).prefix_prior_buckets() == [
-        1024, 2048, 3072, 4096
+        1024, 2048, 4096
     ]
 
 

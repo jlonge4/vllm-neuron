@@ -371,6 +371,7 @@ class NeuronScheduler(Scheduler):
                     if cfg.mixed_sequence_parallel
                     else 1
                 ),
+                allowed=cfg.mixed_decode_row_buckets,
             )
             if self.mixed_batching
             else []

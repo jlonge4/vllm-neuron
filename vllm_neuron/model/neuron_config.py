@@ -252,9 +252,17 @@ class NeuronConfig:
     # cached prefix. bf16 KV cache only. Off by default.
     prefill_prefix_flash: bool = False
     # The prior buckets of prefill_prefix_flash, each a positive multiple of
-    # the KV block size. None gives the multiples of the largest prefill
-    # bucket (the chunk) up to max_model_len - 1.
+    # the KV block size. None gives the chunk times 1, 2, 4, ... until one
+    # holds max_model_len - 1 (the last is rounded down to the chunk multiple
+    # that holds it). The kernel masks the unused prior at runtime, so a
+    # prefix runs in any bucket that holds it; fewer buckets mean fewer
+    # graphs and more masked prior work.
     prefix_prior_buckets: list[int] | None = None
+    # Mixed batching: the decode row buckets that get mixed graphs. None keeps
+    # every eligible decode bucket. A short list (for example [8, 32, 128])
+    # cuts the mixed graph count; a mixed step pads its decode rows up to the
+    # next listed bucket. The largest must be the largest eligible bucket.
+    mixed_decode_row_buckets: list[int] | None = None
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -352,6 +360,7 @@ class NeuronConfig:
             ),
             prefill_prefix_flash=config_dict.get("prefill_prefix_flash", False),
             prefix_prior_buckets=config_dict.get("prefix_prior_buckets"),
+            mixed_decode_row_buckets=config_dict.get("mixed_decode_row_buckets"),
         )
 
     def __post_init__(self):
@@ -458,6 +467,13 @@ class NeuronConfig:
                     f"integers, got {self.prefix_prior_buckets!r}"
                 )
             self.prefix_prior_buckets = sorted(set(buckets))
+        if self.mixed_decode_row_buckets is not None:
+            if not self.mixed_batching:
+                raise ValueError(
+                    "mixed_decode_row_buckets is set but mixed_batching is off. Set "
+                    "mixed_batching to true, or remove mixed_decode_row_buckets."
+                )
+            self.mixed_decode_row_buckets = list(self.mixed_decode_row_buckets)
         if self.mixed_chunk_buckets is not None:
             if not self.mixed_batching:
                 raise ValueError(
