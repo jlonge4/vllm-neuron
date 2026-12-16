@@ -117,8 +117,8 @@ def test_prefix_prior_buckets_default_to_doubling_chunk():
         ([1], 1024),
         ([1024], 1024),  # a full chunk of prefix fits the first bucket
         ([1025], 2048),
-        ([3000], 3072),
-        ([0, 2100], 3072),  # mixed rows: the largest prefix picks the bucket
+        ([3000], 4096),  # doubling buckets: 1024, 2048, 4096
+        ([0, 2100], 4096),  # mixed rows: the largest prefix picks the bucket
     ],
 )
 def test_prefix_flash_selects_prior_bucket(num_computed, expected):
@@ -141,8 +141,8 @@ def test_prefix_flash_off_with_dp_collectives():
 def test_compile_targets_with_prefix_flash():
     targets = NeuronWorker._prefill_compile_targets(_worker(True, prefix_flash=True))
     segs = sorted({kv for _, kv in targets})
-    assert segs == [0, 1024, 2048, 3072, 4096]
-    assert len(targets) == 2 * 5
+    assert segs == [0, 1024, 2048, 4096]
+    assert len(targets) == 2 * 4
 
 
 def test_prior_buckets_config_validation():

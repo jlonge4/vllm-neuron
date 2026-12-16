@@ -111,7 +111,7 @@ def test_prior_buckets_default_to_doubling_mixed_chunk():
         (True, 0, None, 0),
         (True, 896, None, 896),  # the prior bucket that holds the prefix
         (True, 897, None, 1792),
-        (True, 2688, None, 2688),
+        (True, 2688, None, 3584),  # doubling buckets: 896, 1792, 3584, 4480
         (True, 0, True, 896),  # warmup at prior 0: smallest prior bucket
         (True, 0, False, 0),
         (True, 0, 3584, 3584),  # warmup names a prior bucket
@@ -175,7 +175,7 @@ def _worker(runner):
     "prefix_flash, segmented_variants, variants",
     [
         (False, True, [False, True]),
-        (True, True, [False, 896, 1792, 2688, 3584, 4480]),
+        (True, True, [False, 896, 1792, 3584, 4480]),
         (True, False, [False]),  # first-segment graphs only
     ],
 )
