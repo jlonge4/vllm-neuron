@@ -1,0 +1,127 @@
+diff --git a/test/unit/mixed_batching/test_scheduler_mixed.py b/test/unit/mixed_batching/test_scheduler_mixed.py
+index fd9a4b8..9c9151d 100644
+--- a/test/unit/mixed_batching/test_scheduler_mixed.py
++++ b/test/unit/mixed_batching/test_scheduler_mixed.py
+@@ -276,6 +276,38 @@ def test_prompt_next_to_decodes_runs_in_mixed_steps(model_dir, scheduler_cls):
+         assert total == num_tokens + len(decode)
+ 
+ 
++def test_cached_prefix_chunk_falls_back_without_segmented_variants(
++    model_dir, scheduler_cls
++):
++    """mixed_segmented_variants off: only a first chunk shares a step.
++
++    The first chunk of p9 runs next to the decodes. Its later chunks have a
++    cached prefix, so they run as stock chunked-prefill steps with the decodes
++    held back, and the decodes resume after the prompt.
++    """
++    scheduler = _make_scheduler(
++        model_dir,
++        mixed=True,
++        scheduler_cls=scheduler_cls,
++        neuron_config={"mixed_segmented_variants": False},
++    )
++    arrivals = dict(_DECODES)
++    arrivals[_LONG_AT] = [("p9", 1500, 8)]
++    trace = _run(scheduler, arrivals, num_steps=_LONG_AT + 6)
++    long_steps = [
++        t for t in trace[_LONG_AT:] if any(r[0] == "p9" and r[4] for r in t[0])
++    ]
++    assert sum(next(r[2] for r in t[0] if r[0] == "p9") for t in long_steps) == 1500
++    first, *rest = long_steps
++    assert sorted(r[0] for r in first[0] if not r[4]) == ["d0", "d1", "d2", "d3"]
++    assert rest, "the prompt took one step"
++    for rows, _, _, _ in rest:
++        assert [r[0] for r in rows] == ["p9"]
++    # The decodes run again once the prompt is done.
++    after = trace[_LONG_AT + len(long_steps)][0]
++    assert {"d0", "d1", "d2", "d3"} <= {r[0] for r in after}
++
++
+ def test_mixed_cap_is_restored_after_the_call(model_dir):
+     scheduler = _make_scheduler(model_dir, mixed=True)
+     arrivals = {0: [("d0", 96, 400)], 2: [("p1", 900, 4)]}
+diff --git a/vllm_neuron/model/neuron_config.py b/vllm_neuron/model/neuron_config.py
+index 04b83e0..43204a4 100644
+--- a/vllm_neuron/model/neuron_config.py
++++ b/vllm_neuron/model/neuron_config.py
+@@ -222,6 +222,11 @@ class NeuronConfig:
+     # largest equals long_prefill_token_threshold. None with mixed_batching on
+     # gives [long_prefill_token_threshold].
+     mixed_chunk_buckets: list[int] | None = None
++    # Compile the mixed graphs for a chunk after a cached prefix (segmented
++    # prefill) as well as for a first-segment chunk. False compiles only the
++    # first-segment graphs; a chunk after a cached prefix then runs as a stock
++    # chunked-prefill step with the decodes held back for that step.
++    mixed_segmented_variants: bool = True
+ 
+     @classmethod
+     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
+@@ -311,6 +316,7 @@ class NeuronConfig:
+             ),
+             mixed_batching=config_dict.get("mixed_batching", False),
+             mixed_chunk_buckets=config_dict.get("mixed_chunk_buckets"),
++            mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
+         )
+ 
+     def __post_init__(self):
+@@ -366,6 +372,11 @@ class NeuronConfig:
+             raise TypeError(
+                 f"mixed_batching must be a boolean, got {self.mixed_batching!r}"
+             )
++        if not isinstance(self.mixed_segmented_variants, bool):
++            raise TypeError(
++                "mixed_segmented_variants must be a boolean, got "
++                f"{self.mixed_segmented_variants!r}"
++            )
+         if self.mixed_chunk_buckets is not None:
+             if not self.mixed_batching:
+                 raise ValueError(
+diff --git a/vllm_neuron/vllm/core/scheduler.py b/vllm_neuron/vllm/core/scheduler.py
+index fccea08..b2a6a12 100644
+--- a/vllm_neuron/vllm/core/scheduler.py
++++ b/vllm_neuron/vllm/core/scheduler.py
+@@ -346,6 +346,11 @@ class NeuronScheduler(Scheduler):
+         # Mixed batching: one prefill chunk of up to C tokens shares a step with
+         # the running decodes. Off by default, and then nothing below changes.
+         self.mixed_batching: bool = cfg.mixed_batching
++        # Without segmented mixed graphs, a chunk after a cached prefix runs
++        # as a stock chunked-prefill step (decodes held back for that step).
++        self.mixed_continues_prefill: bool = (
++            cfg.mixed_batching and cfg.mixed_segmented_variants
++        )
+         self.mixed_chunk_buckets: list[int] = (
+             resolve_mixed_chunk_buckets(
+                 cfg.mixed_chunk_buckets,
+@@ -2233,7 +2238,7 @@ class NeuronScheduler(Scheduler):
+         )
+         running_holdback: list[Request] = []
+         max_num_running_reqs_override: int | None = None
+-        if self.has_prefill_in_running and not self.mixed_batching:
++        if self.has_prefill_in_running and not self.mixed_continues_prefill:
+             # 3.1 Ongoing prefill segments in running queue - hide decode requests
+             running_holdback = [
+                 req for req in self.running if not self._is_prefill_request(req)
+diff --git a/vllm_neuron/vllm/worker/neuron_worker.py b/vllm_neuron/vllm/worker/neuron_worker.py
+index 974432a..19730c2 100644
+--- a/vllm_neuron/vllm/worker/neuron_worker.py
++++ b/vllm_neuron/vllm/worker/neuron_worker.py
+@@ -2473,12 +2473,17 @@ class NeuronWorker(WorkerBase):
+         if not chunk_buckets:
+             return []
+         decode_buckets = set(self.model_runner.mixed_decode_buckets)
++        variants = (
++            (False, True)
++            if self.model_runner.neuron_config.mixed_segmented_variants
++            else (False,)
++        )
+         return [
+             (c, b, s, segmented)
+             for c in chunk_buckets
+             for b, s in self._decode_compile_targets()
+             if b in decode_buckets
+-            for segmented in (False, True)
++            for segmented in variants
+         ]
+ 
+     def _build_mixed_trace_jobs(
