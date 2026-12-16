@@ -242,6 +242,10 @@ def build_mixed_attention_metadata(
         slot_mappings=chunk_slot_mappings,
         prefix_flash=prefix_flash,
     )
+    # A mixed chunk always starts on a KV block (_prepare_mixed_model_input
+    # raises otherwise), so prefix_flash_attention may read it back per block.
+    for per_layer in {id(v): v for v in chunk.values()}.values():
+        per_layer["chunk_block_aligned"] = True
     decode = build_attention_metadata(
         kv_cache_groups,
         list(decode_block_tables),

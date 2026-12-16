@@ -1148,6 +1148,13 @@ class LlamaAttention(nn.Module):
                 raise NotImplementedError(
                     "prefill_prefix_flash supports a bf16 KV cache only"
                 )
+            # A mixed chunk starts on a KV block (the runner checks it), so
+            # its K/V are read back per block rather than per token.
+            chunk_valid = (
+                (slot_mapping >= 0) & (slot_mapping < max_slot)
+                if attn_metadata[layer_name].get("chunk_block_aligned")
+                else None
+            )
             attn_output = NF.prefix_flash_attention(
                 q,
                 k_cache=self.k_cache,
@@ -1158,6 +1165,7 @@ class LlamaAttention(nn.Module):
                 prior_len=kv_segment_size,
                 scale=self.scaling,
                 tp_out=True,
+                chunk_valid=chunk_valid,
             )  # [Nh, Dh, T]
         elif kv_segment_size:
             # K/V cache write was folded into the qkv kernel above; just

@@ -66,6 +66,45 @@ def gather_paged_slots(cache: Tensor, slot_mapping: Tensor) -> Tensor:
     return cache[slots // block_size, :, slots % block_size, :].permute(1, 0, 2)
 
 
+def gather_paged_chunk(
+    cache: Tensor,
+    block_table: Tensor,
+    cached_seq_len: Tensor,
+    num_tokens: int,
+    valid: Tensor,
+) -> Tensor:
+    """Read a block-aligned chunk back from a paged cache, one block per DMA.
+
+    The chunk starts at position ``cached_seq_len``, which must be a multiple
+    of the block size (a mixed-step chunk always is; the runner checks it), so
+    its tokens fill whole blocks ``block_table[cached // bs : ...]``. This is
+    ``num_tokens / block_size`` block reads instead of ``num_tokens`` per-token
+    reads (``gather_paged_slots``).
+
+    Args:
+        cache: Paged cache ``[num_blocks, num_kv_heads, block_size, D]``.
+        block_table: Block table ``[1, max_blocks]`` (or ``[max_blocks]``).
+        cached_seq_len: The cached prefix length (one element), a multiple of
+            the block size.
+        num_tokens: Static chunk width T (padded rows included).
+        valid: ``[T]`` bool, the real (not padded) rows. Padded rows read as
+            zero so stale cache values cannot reach the output.
+
+    Returns:
+        ``[num_kv_heads, T, D]``.
+    """
+    num_blocks, nkv, block_size, d = cache.shape
+    nb = -(-num_tokens // block_size)
+    bt = block_table.reshape(-1)
+    start = cached_seq_len.reshape(-1)[:1].to(torch.long) // block_size
+    pos = (start + torch.arange(nb, device=cache.device)).clamp(0, bt.shape[0] - 1)
+    idx = bt.index_select(0, pos).to(torch.long).clamp(0, num_blocks - 1)
+    out = cache.index_select(0, idx).permute(1, 0, 2, 3).reshape(nkv, nb * block_size, d)
+    out = out[:, :num_tokens]
+    keep = valid.reshape(1, num_tokens, 1)
+    return torch.where(keep, out, torch.zeros_like(out))
+
+
 def prefix_flash_attention(
     q: Tensor,
     k_cache: Tensor,
@@ -78,6 +117,7 @@ def prefix_flash_attention(
     k: Optional[Tensor] = None,
     v: Optional[Tensor] = None,
     tp_out: bool = True,
+    chunk_valid: Optional[Tensor] = None,
 ) -> Tensor:
     """Causal attention of a chunk over its paged cached prefix and itself.
 
@@ -102,16 +142,22 @@ def prefix_flash_attention(
         k: Optional ``[Nkv, T, D]`` chunk keys.
         v: Optional ``[Nkv, T, D]`` chunk values.
         tp_out: Output ``[Nh, D, T]`` when True, else ``[Nh, T, D]``.
+        chunk_valid: ``[T]`` bool of real rows. When given (and ``k`` / ``v``
+            are not), the chunk is block-aligned and its K/V are read back one
+            block per DMA (``gather_paged_chunk``) instead of per token.
 
     Returns:
         Attention output in the ``tp_out`` layout.
     """
     if k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         raise NotImplementedError("prefix_flash_attention supports a bf16 KV cache only")
+    T = q.shape[1]
     if k is None:
-        k = gather_paged_slots(k_cache, slot_mapping)
+        k = (gather_paged_chunk(k_cache, block_table, cached_seq_len, T, chunk_valid)
+             if chunk_valid is not None else gather_paged_slots(k_cache, slot_mapping))
     if v is None:
-        v = gather_paged_slots(v_cache, slot_mapping)
+        v = (gather_paged_chunk(v_cache, block_table, cached_seq_len, T, chunk_valid)
+             if chunk_valid is not None else gather_paged_slots(v_cache, slot_mapping))
     k_prior = gather_paged_prior(k_cache, block_table, prior_len, cached_seq_len)
     v_prior = gather_paged_prior(v_cache, block_table, prior_len, cached_seq_len)
     prior_used_len = cached_seq_len.reshape(1).to(torch.float32)
