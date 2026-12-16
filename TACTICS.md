@@ -1,0 +1,57 @@
+# Mixed batching: tactics log
+
+Every direction tried on the mixed step, kept or dropped, with its prediction, floor, measured result
+and basis. The method follows an entitle, measure, attribute, change one thing loop.
+
+Setup for all rows unless noted:
+- Model: NousResearch/Hermes-3-Llama-3.1-8B. It has the same shapes as Llama-3.1-8B and is used as a
+  substitute for it.
+- Hardware: trn2.3xlarge, TP4, LNC2, bf16, block size 32.
+- Neuron SDK 2.34, vllm 0.32.0 with the V2 Neuron model runner.
+
+## Entitlement (floor_ideal = max(sum W / P, mandatory Q / BW) + collectives)
+
+Roofs per LNC2 rank:
+- P = 158 TFLOP/s bf16 (spec).
+- BW = 622 GB/s. This is 2 physical cores at the measured all-core copy roof of 311 GB/s.
+- Link = 85 GB/s. This is the measured ring fit at MB sizes, LNC1 TP8.
+- All-reduce latency = 8 us.
+
+Decode KV length is 1536 tokens. The mixed program is the prefill program plus the decode program,
+with the weights read once.
+
+| program | 32 layers | 2 layers | 4 layers |
+|---|---|---|---|
+| prefill_s1024 | 33.0 ms | 2.07 ms | 4.14 ms |
+| decode_b4 | 6.9 ms | 0.84 ms | 1.25 ms |
+| mixed_c1024_b4 | 33.2 ms | 2.09 ms | 4.16 ms |
+
+The collective term depends on the link roof. At the 1.28 TB/s spec link the 32-layer floors are
+24.2, 6.9 and 24.3 ms.
+
+## Baseline (1c0f41f), 2-layer and 4-layer isolation
+
+Device time per graph, median of the live trace (nc_exec_running, rank 0):
+
+| graph | 2 layers | 4 layers | per layer | fixed |
+|---|---|---|---|---|
+| prefill_s1024 | 3.96 ms | 6.86 ms | 1.446 ms | 1.07 ms |
+| decode_b4 | 1.50 ms | 2.10 ms | 0.298 ms | 0.91 ms |
+| mixed_c1024_b4 | 48.34 ms | 52.09 ms | 1.874 ms | 44.6 ms |
+
+What the profile shows for the mixed step:
+- About 43 ms of each step is whole-KV-cache copies (nki_hop.py DMA). There are 4 per layer, and each
+  moves 888 MB per physical core.
+- The KV pool is 6.62 GiB per rank at every depth, so the per-layer cache shrinks as layers are added.
+  The total copy bytes, and so the copy time, stay the same at every depth.
+- The cause: the chunk's in-kernel K/V write creates a cache version. Two users then take that
+  version: the chunk's segmented attention, which reads it, and the decode attention_block_tkg, which
+  writes it in place. The compiler copies the cache to keep the version the attention reads.
+
+## Directions
+
+| id | direction | class | mechanism | predicted | floor | measured | outcome |
+|---|---|---|---|---|---|---|---|
+| T1 | Fix 1: first-segment chunk uses the stock prefill attention (flash plus the paged K/V write); decode rows keep attention_block_tkg (7d9c16a) | between | The chunk attention no longer reads the cache, so no cache version has a reader and a later in-place writer, and the copies go away | 2-layer mixed from 48.3 to about 5 ms (fixed cost from 44.6 to about 1 ms) | 2.09 ms (2 layers) | 2-layer mixed_c1024_b4 48.34 to 5.10 ms (n=11, p90 5.81); prefill 3.95, decode 1.50 in the same run | Kept at 2 layers, pending the 32-layer bench |
+| T2 | D2: decode rows run before the chunk (c7245e2, WIP) | between | One writer per cache version, so the segmented chunk path (cached prefix) also avoids the copies | Copies go away for chunks after a cached prefix | 2.09 ms (2 layers) | CPU tests only (62 passed); not device-verified | Pending |
+| T3 | Fix 2: sequence-parallel rows (reduce-scatter and all-gather instead of all-reduce) | between | Norms and residual adds on (C+B)/TP rows | About 0 for collectives (same ring bytes); at most the norm and residual time | | Not built | Ranked after T1 and T2 |
