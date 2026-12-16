@@ -65,5 +65,59 @@ What the profile shows for the mixed step:
 | T8 | Small chunks, no new code: C=512 and C=256 with Fix 1 + T2 | serving | A smaller chunk shortens the longest mixed step, so tail ITL drops | p99 and max ITL fall to about the C-sized mixed step (about 35 ms at C=512, 25 ms at C=256, 32 layers). 3500-token TTFT rises by about (steps - 1) times the per-step fixed cost | | | Pending. Stop if tail ITL does not drop |
 | T9 | Shared projections over C+B rows: one qkv_proj with fused RoPE, one paged KV write over the joined slot mapping, flash or segmented attention on the chunk rows and attention_tkg core on the decode rows, one o_proj, one all-reduce | between | Attention weights read once; one KV writer, then readers, so no cache copies without T2's ordering | About 1.446 ms per layer plus a small decode-attention term (about 0.05 ms), against the T7 slope | 1.04 ms per layer | | Pending |
 | T10 | Chunk size from a latency budget: while decodes run, the largest C whose mixed step stays within k decode steps, from a measured step-time-vs-C curve; single-shot stock prefill when no decodes run | serving | Bounds ITL by construction | Set after T8 and the step-time curve | | | Pending |
+| T11 | High concurrency: stock A vs mixed Fix 1 at c up to 128 (1024/512) and 8192/1024 up to c=32, same buckets in both arms | serving | Mixed keeps decodes running next to each chunk, so the max ITL falls from k x P to about M at the same tok/s | See the High concurrency section | | | Pending |
 
-Order from the review: T4, T5 and T6, T7, T2v, T8, T9, T10, then D5f, D5c, the MLP tile edge and T3 last.
+## High concurrency (T11), predictions before measuring
+
+Both arms use the same config: max-num-seqs 128, max_model_len 9216, budget (max-num-batched-tokens) 8320,
+prefill buckets [512, 1024, 2048, 4096, 8192, 8320], decode B buckets [1, 2, 4, 8, 16, 32, 64, 128] and
+decode context buckets [2048] plus the implicit 9216. The 8320 prefill bucket exists only to make the 8320
+budget valid; no step in this matrix has more than 8192 prefill tokens. The budget is 8192 + 128 so that an
+8192-token chunk fits next to 128 decode rows. Mixed adds chunk buckets [1024, 8192] (4096 is dropped because
+no ISL in the matrix uses it) with only first-segment mixed graphs (mixed_segmented_variants=false; a chunk
+after a cached prefix would run as a stock chunked-prefill step). The mixed arm is Fix 1 (7d9c16a) with
+that flag.
+
+Graphs to compile: stock A 22 (6 prefill, 16 decode); mixed 50 (6 prefill, 16 decode, 28 mixed:
+2 chunk buckets x 7 even B x 2 context buckets). Estimate from the last full build (about 40 graphs in
+2866 s, about 72 s per graph, with 2 to 3x for the 8k graphs): stock A 35 to 50 min, mixed 75 to 110 min.
+
+KV fit. One token costs about 32.7 KB per rank (2 KV heads x 128 x 2 bytes x K and V x 32 layers, plus
+the measured pool overhead: 6.62 GiB holds 217k tokens at cap_fraction 0.30). The cap fraction is raised
+to 0.55 in both arms, about 12.1 GiB and 398k tokens; it backs off if the HBM does not fit.
+
+| shape | c | tokens per request | KV needed | fits at 0.55 |
+|---|---|---|---|---|
+| 1024 / 512 | 128 | 1536 | 197k | yes |
+| 8192 / 1024 | 32 | 9216 | 295k | yes (needs a cap of at least 0.41) |
+| 8192 / 1024 | 48 | 9216 | 442k | no, not run |
+
+Cycle model. One cycle is OSL decode steps plus c prefills.
+- Stock: T = OSL x D(c) + c x P. A burst of k waiting prompts stalls every decode for about k x P, so max ITL is about k x P.
+- Mixed: T = (OSL - c) x D(c) + c x M with M = P + D(c), so T = OSL x D(c) + c x P, the same as stock. Max ITL is about M.
+- tok/s = c x OSL / T.
+
+Inputs. D(B) at context 2048 is extrapolated from the measured B <= 8 steps (9.3 ms at B=1, slope about
+0.33 ms per row): D(16) 14.3, D(32) 19.6, D(64) 30, D(128) 51 ms. At context about 8.7k, the KV read adds
+about 0.75 ms per row: D(1) 9.8, D(4) 12, D(8) 15, D(16) 21, D(32) 33 ms. P is 55 ms for a 1024 prompt
+(stock A TTFT at c=1, 61 ms, minus the first decode) and about 450 ms for an 8192 prompt (2x the
+4096-bucket step plus the causal attention term). The B > 8 values are extrapolations; measured D(B)
+replaces them after the run.
+
+| cell (ISL / OSL / c) | predicted tok/s, both arms | stock max ITL | mixed max ITL |
+|---|---|---|---|
+| 1024 / 512 / 16 | 1000 | 0.9 s | 70 ms |
+| 1024 / 512 / 32 | 1390 | 1.8 s | 75 ms |
+| 1024 / 512 / 64 | 1740 | 3.5 s | 85 ms |
+| 1024 / 512 / 128 | 1980 | 7.0 s | 105 ms |
+| 8192 / 1024 / 1 | 98 | (no stall) | (no stall) |
+| 8192 / 1024 / 4 | 290 | 1.8 s | 460 ms |
+| 8192 / 1024 / 8 | 430 | 3.6 s | 465 ms |
+| 8192 / 1024 / 16 | 570 | 7.2 s | 470 ms |
+| 8192 / 1024 / 32 | 680 | 14.4 s | 485 ms |
+
+The mixed arm runs one chunk per step, so a burst of c arrivals queues: the last of the burst waits about
+c x M for its first token, against about c x P / 8 for stock (8 prompts of 1024 per 8192-token step). So
+mixed TTFT p90 is predicted to be worse than stock under the opening burst at c >= 32 on the 1024 shape.
+
+Order from the review: T4, T5 and T6, then T11 (added), T7, T2v, T9 (2 and 4 layers), T8, T9 at 32 layers, T10, then D5c, the MLP tile edge and T3 last. D5f moved to a separate branch (d5f-tkg-dma).
