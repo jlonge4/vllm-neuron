@@ -840,6 +840,10 @@ class LlamaAttention(nn.Module):
         # 3. Chunk attention.
         q_chunk = q[:C].reshape(C, nh, dh).transpose(0, 1)  # [Nh, C, Dh]
         kv_segment_size = chunk_meta.get("kv_segment_size")
+        if kv_segment_size and chunk_meta.get("prefix_flash"):
+            raise NotImplementedError(
+                "mixed_shared_projections does not take prefill_prefix_flash"
+            )
         if kv_segment_size:
             chunk_attn = NF.segmented_attention(
                 q_chunk,

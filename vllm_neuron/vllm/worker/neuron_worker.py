@@ -2468,24 +2468,28 @@ class NeuronWorker(WorkerBase):
                 )
         return jobs
 
-    def _mixed_compile_targets(self) -> list[tuple[int, int, int, bool]]:
+    def _mixed_compile_targets(self) -> list[tuple[int, int, int, bool | int]]:
         """Enumerate (chunk, batch, ctx, segmented) mixed graphs.
 
         Empty unless mixed batching is on. A mixed graph pairs each mixed
         chunk bucket with each mixed decode target from
         ``_decode_compile_targets``, in two variants: a first-segment chunk
         (flash attention, ``segmented=False``) and a chunk after a cached
-        prefix (segmented prefill, ``segmented=True``).
+        prefix (segmented prefill, ``segmented=True``). With
+        ``prefill_prefix_flash`` the second variant is one graph per prior
+        bucket, and ``segmented`` is that bucket (an int).
         """
         chunk_buckets = getattr(self.model_runner, "mixed_chunk_buckets", None)
         if not chunk_buckets:
             return []
         decode_buckets = set(self.model_runner.mixed_decode_buckets)
-        variants = (
-            (False, True)
-            if self.model_runner.neuron_config.mixed_segmented_variants
-            else (False,)
-        )
+        prefix_flash = getattr(self.model_runner, "prefix_flash_enabled", None)
+        if not self.model_runner.neuron_config.mixed_segmented_variants:
+            variants: tuple[bool | int, ...] = (False,)
+        elif callable(prefix_flash) and prefix_flash() is True:
+            variants = (False, *self.model_runner.prefix_prior_buckets())
+        else:
+            variants = (False, True)
         return [
             (c, b, s, segmented)
             for c in chunk_buckets

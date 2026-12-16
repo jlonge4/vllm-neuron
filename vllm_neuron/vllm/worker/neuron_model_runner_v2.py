@@ -3996,6 +3996,9 @@ class NeuronModelRunnerV2:
                 kv_segment_size=model_input.kv_segment_size,
                 decode_block_tables=model_input.block_tables,
                 decode_slot_mappings=model_input.mixed_decode_slot_mappings,
+                prefix_flash=bool(
+                    model_input.kv_segment_size and self.prefix_flash_enabled()
+                ),
             )
         if model_input.is_prefill:
             max_query_len = model_input.padded_num_tokens
@@ -6255,13 +6258,16 @@ class NeuronModelRunnerV2:
         """The static prior lengths of the prefix flash graphs, ascending.
 
         ``NeuronConfig.prefix_prior_buckets`` when set, else the multiples of
-        the largest prefill bucket (the chunk size: chunked prefixes are
-        multiples of it) up to ``max_model_len - 1``.
+        the chunk size up to ``max_model_len - 1``: the largest mixed chunk
+        bucket with mixed batching, else the largest prefill bucket. Chunked
+        prefixes are multiples of the chunk, so each takes a bucket that it
+        fills.
         """
         config = self.neuron_config
         if getattr(config, "prefix_prior_buckets", None):
             return list(config.prefix_prior_buckets)
-        chunk = max(config.num_batched_tokens_buckets)
+        mixed_chunks = getattr(self, "mixed_chunk_buckets", None)
+        chunk = max(mixed_chunks or config.num_batched_tokens_buckets)
         max_prior = max(self.max_model_len - 1, 1)
         return [chunk * k for k in range(1, -(-max_prior // chunk) + 1)]
 
@@ -7180,7 +7186,13 @@ class NeuronModelRunnerV2:
                 f"bucket {self.mixed_chunk_buckets}."
             )
         start = int(num_computed[chunk_row])
-        inside = [b for b in self.block_sizes if start % b]
+        # Prefix flash attention masks the prefix by its length, so a start
+        # inside a block is fine there.
+        inside = (
+            []
+            if self.prefix_flash_enabled()
+            else [b for b in self.block_sizes if start % b]
+        )
         if inside:
             raise RuntimeError(
                 f"Mixed prefill chunk starts at token {start}, inside a "
@@ -7221,7 +7233,7 @@ class NeuronModelRunnerV2:
         decode_ctx_bucket: int | None,
         device: torch.device | None = None,
         stage: bool = False,
-        segmented: bool | None = None,
+        segmented: bool | int | None = None,
     ) -> NeuronModelInput:
         """Upload the operands of one mixed step (see build_mixed_step_inputs).
 
@@ -7232,8 +7244,12 @@ class NeuronModelRunnerV2:
 
         A chunk with no cached prefix (a first segment) runs flash attention,
         as a stock prefill bucket does; a chunk after a cached prefix runs
-        segmented prefill. ``segmented`` overrides that choice for the
-        synthetic warmup inputs, which build both graph variants at prior 0.
+        segmented prefill, or with ``prefill_prefix_flash`` prefix flash
+        attention at the smallest prior bucket that holds the prefix.
+        ``segmented`` overrides that choice for the synthetic warmup inputs,
+        which build every graph variant at prior 0: a bool picks the first
+        segment (False) or the segmented graph (True), and a positive int
+        names the chunk's ``kv_segment_size`` (a prior bucket) directly.
         """
         rs = self.request_state
         device = self.device if device is None else device
@@ -7254,9 +7270,9 @@ class NeuronModelRunnerV2:
             ],
             max_model_len=self.max_model_len,
         )
-        if segmented is None:
-            segmented = host.cached_seq_len > 0
-        chunk_kv_segment_size = self.kv_segment_size if segmented else 0
+        chunk_kv_segment_size = self._mixed_chunk_kv_segment_size(
+            int(host.cached_seq_len), segmented
+        )
 
         def up(arr, *key):
             return self._upload_operand(("mixed", *key), arr, device, stage)
@@ -7312,13 +7328,41 @@ class NeuronModelRunnerV2:
             mixed_decode_row_to_slot=up(host.decode_row_to_slot, "decode_row_to_slot"),
         )
 
+    def _mixed_chunk_kv_segment_size(
+        self, cached: int, segmented: bool | int | None = None
+    ) -> int:
+        """The ``kv_segment_size`` of a mixed step's chunk.
+
+        0 for a first segment. After a cached prefix, the segment size of
+        segmented prefill, or with ``prefill_prefix_flash`` the smallest prior
+        bucket that holds the ``cached`` tokens.
+
+        Args:
+            cached: Cached prefix tokens of the chunk.
+            segmented: None picks by ``cached``. A bool forces the first
+                segment (False) or the variant after a cached prefix (True).
+                A positive int (not a bool) is returned as is.
+        """
+        if segmented is not None and not isinstance(segmented, (bool, np.bool_)):
+            value = int(segmented)
+            if value < 0:
+                raise ValueError(f"mixed chunk kv_segment_size {value} is negative")
+            return value
+        if segmented is None:
+            segmented = cached > 0
+        if not segmented:
+            return 0
+        if self.prefix_flash_enabled():
+            return self.prefix_prior_bucket(cached)
+        return self.kv_segment_size
+
     def _build_mixed_synthetic_inputs(
         self,
         chunk_bucket: int,
         batch_size: int,
         ctx_bucket: int | None = None,
         device: torch.device | None = None,
-        segmented: bool = False,
+        segmented: bool | int = False,
     ) -> NeuronModelInput:
         """Build a synthetic input for one mixed graph shape.
 
@@ -7326,7 +7370,8 @@ class NeuronModelRunnerV2:
         slots, each with its own synthetic block row. A request state has
         ``max_num_reqs`` slots, so a full decode bucket next to the chunk has
         pad rows; the graph shape is the same. ``segmented`` selects the
-        graph variant for a chunk after a cached prefix.
+        graph variant for a chunk after a cached prefix: True, or the chunk's
+        ``kv_segment_size`` (see ``_mixed_chunk_kv_segment_size``).
         """
         if self.neuron_config.decode_context_length_buckets is None:
             ctx_bucket = None
@@ -7362,7 +7407,7 @@ class NeuronModelRunnerV2:
         chunk_bucket: int,
         batch_size: int,
         ctx_bucket: int | None = None,
-        segmented: bool = False,
+        segmented: bool | int = False,
     ) -> None:
         """Compile one mixed graph via the synthetic mixed input."""
         if chunk_bucket not in self.mixed_chunk_buckets:

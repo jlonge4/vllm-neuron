@@ -39,6 +39,11 @@ def gather_paged_prior(
     assert prior_len % block_size == 0, (prior_len, block_size)
     nb = prior_len // block_size
     idx = block_table.reshape(-1)[:nb].to(torch.long).clamp(0, num_blocks - 1)
+    if idx.shape[0] < nb:
+        # A prior bucket wider than the block table (the last bucket rounds
+        # max_model_len up): the extra blocks sit past any cached length and
+        # are zeroed below, so block 0 stands in for them.
+        idx = torch.cat([idx, idx.new_zeros(nb - idx.shape[0])])
     prior = cache.index_select(0, idx)  # [nb, nkv, bs, d]
     prior = prior.permute(1, 0, 2, 3).reshape(nkv, prior_len, d)
     pos = torch.arange(prior_len, device=cache.device).view(1, prior_len, 1)

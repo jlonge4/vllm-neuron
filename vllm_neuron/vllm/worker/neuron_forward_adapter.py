@@ -194,6 +194,7 @@ def build_mixed_attention_metadata(
     kv_segment_size: int,
     decode_block_tables: Sequence[torch.Tensor],
     decode_slot_mappings: Sequence[torch.Tensor],
+    prefix_flash: bool = False,
 ) -> dict[str, dict]:
     """Build per-layer metadata for a mixed step (one chunk next to decode rows).
 
@@ -209,7 +210,9 @@ def build_mixed_attention_metadata(
     ``kv_segment_size`` selects the chunk's attention, as for a stock
     prefill. 0 is a first segment (no cached prefix): flash attention on the
     chunk with the paged KV write, as a stock prefill bucket runs it. A
-    nonzero size runs segmented prefill over the cached prefix and the chunk.
+    nonzero size runs segmented prefill over the cached prefix and the chunk,
+    or with ``prefix_flash`` one ``prefix_flash_attention`` pass whose static
+    prior bucket is ``kv_segment_size`` (``NeuronConfig.prefill_prefix_flash``).
 
     Args:
         kv_cache_groups (Sequence[KVCacheGroupSpec]): Cache groups with layer
@@ -222,6 +225,8 @@ def build_mixed_attention_metadata(
             for a first segment.
         decode_block_tables: Per group ``[B, ctx width]`` int32 tables.
         decode_slot_mappings: Per group ``[B]`` int64 decode KV-write slots.
+        prefix_flash: Mark the chunk for ``prefix_flash_attention`` when
+            ``kv_segment_size`` is positive.
 
     Returns:
         A mapping from layer name to its group's mixed metadata dict.
@@ -235,6 +240,7 @@ def build_mixed_attention_metadata(
         cached_seq_len=cached_seq_len,
         kv_segment_size=kv_segment_size,
         slot_mappings=chunk_slot_mappings,
+        prefix_flash=prefix_flash,
     )
     decode = build_attention_metadata(
         kv_cache_groups,
