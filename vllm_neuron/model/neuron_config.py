@@ -431,11 +431,6 @@ class NeuronConfig:
                 "mixed_sequence_parallel is set but mixed_batching is off. Set "
                 "mixed_batching to true, or remove mixed_sequence_parallel."
             )
-        if self.mixed_sequence_parallel and self.mixed_shared_projections:
-            raise ValueError(
-                "mixed_sequence_parallel and mixed_shared_projections cannot both be "
-                "set yet: the shared-projection path still all-reduces."
-            )
         if not isinstance(self.mixed_shared_projections, bool):
             raise TypeError(
                 "mixed_shared_projections must be a boolean, got "

@@ -619,6 +619,14 @@ class LlamaAttention(nn.Module):
             if self.mixed_sequence_parallel and self.world_size > 1:
                 # >>> PARALLELISM: SP gather (tp_group): (C + B)/TP -> C + B <<<
                 hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+                if self.mixed_shared_projections:
+                    return self.forward_mixed_shared(
+                        hidden_states,
+                        positions,
+                        position_embeddings,
+                        attn_metadata,
+                        sequence_parallel=True,
+                    )
                 return self.forward_mixed(
                     hidden_states,
                     positions,
@@ -756,6 +764,7 @@ class LlamaAttention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
+        sequence_parallel: bool = False,
     ) -> torch.Tensor:
         """Mixed step with the attention projections shared by all C + B rows.
 
@@ -769,8 +778,9 @@ class LlamaAttention(nn.Module):
         2. one paged K/V write over the joined slot mapping (chunk slots, then
            decode slots);
         3. the chunk attention: flash attention on the chunk's own Q/K/V for a
-           first segment, or ``attention_segmented_cte`` over the cache after a
-           cached prefix;
+           first segment; after a cached prefix, ``prefix_flash_attention``
+           (gathered prior plus the chunk's own K/V from step 1, no readback)
+           or ``attention_segmented_cte`` over the cache;
         4. the decode attention core of ``attention_block_tkg`` on the decode
            rows, with their precomputed Q/K/V (no projections, no cache write);
         5. one ``o_proj`` over the C + B attention outputs.
@@ -784,9 +794,14 @@ class LlamaAttention(nn.Module):
             positions: ``[C + B]`` positions.
             position_embeddings: ``(cos, sin)``, each ``[C + B, Dh]``.
             attn_metadata: Mixed metadata (``build_mixed_attention_metadata``).
+            sequence_parallel: Reduce-scatter the output to ``(C + B) / TP``
+                rows per rank instead of all-reducing it (the caller gathered
+                the input).
 
         Returns:
-            ``[C + B, H]`` attention output, all-reduced over the TP group.
+            ``[C + B, H]`` attention output all-reduced over the TP group, or
+            this rank's ``[(C + B) / TP, H]`` rows of it when
+            ``sequence_parallel``.
         """
         if self.dcp_size > 1 or self.attention_dp_size > 1:
             raise NotImplementedError(
@@ -841,10 +856,23 @@ class LlamaAttention(nn.Module):
         q_chunk = q[:C].reshape(C, nh, dh).transpose(0, 1)  # [Nh, C, Dh]
         kv_segment_size = chunk_meta.get("kv_segment_size")
         if kv_segment_size and chunk_meta.get("prefix_flash"):
-            raise NotImplementedError(
-                "mixed_shared_projections does not take prefill_prefix_flash"
-            )
-        if kv_segment_size:
+            # The chunk's K/V come straight from the shared projection, so
+            # only the prior is gathered from the cache.
+            chunk_slots = slots[:C]
+            chunk_attn = NF.prefix_flash_attention(
+                q_chunk,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_table=chunk_meta["block_table_tensor"],
+                slot_mapping=chunk_slots,
+                cached_seq_len=chunk_meta.get("cached_seq_len"),
+                prior_len=kv_segment_size,
+                scale=self.scaling,
+                k=k[:, :C],
+                v=v[:, :C],
+                tp_out=True,
+            )  # [Nh, Dh, C]
+        elif kv_segment_size:
             chunk_attn = NF.segmented_attention(
                 q_chunk,
                 k_cache=self.k_cache,
@@ -917,6 +945,9 @@ class LlamaAttention(nn.Module):
         # 5. One output projection for all rows, then one all-reduce.
         attn = torch.cat([chunk_attn, decode_attn.to(chunk_attn.dtype)], dim=2)
         output = NF.o_proj(attn.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
+        if sequence_parallel:
+            # >>> PARALLELISM: one reduce-scatter for both parts, back to SP <<<
+            return self.tp_group.reduce_scatter(output, dim=0).contiguous()
         # >>> PARALLELISM: one all-reduce for both parts <<<
         self.attn_tp_group.all_reduce(output)
         return output

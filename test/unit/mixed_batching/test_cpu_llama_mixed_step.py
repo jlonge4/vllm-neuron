@@ -18,15 +18,16 @@ logits of the chunk's last token and of A's decode row, and every written
 KV row, must match. Each case runs with the split mixed path, with
 mixed_shared_projections (one qkv_proj, one K/V write and one o_proj for all
 rows), and with mixed_sequence_parallel (norms and residual adds on the rank's
-rows, attention and MLP gather and reduce-scatter, as a stock prefill does).
+rows, attention and MLP gather and reduce-scatter, as a stock prefill does),
+and with both (shared_sp).
 The chunk_only shape pads both decode rows (no live decode row next to the
 chunk); it checks the chunk logits and the cache only.
 
 cached_prefix_flash is cached_prefix with prefill_prefix_flash: the mixed
 chunk runs prefix_flash_attention over the gathered prefix at prior bucket
 PRIOR_BUCKET, and the reference stays the stock segmented prefill step. It
-runs with the split and sp variants (mixed_shared_projections does not take
-prefix flash).
+runs with every variant; the shared variants pass the chunk's K/V from the
+shared projection instead of reading them back.
 
 Run with (Linux x86_64, Neuron packages installed, no device needed):
     VLLM_NEURON_CPU_MODE=1 pytest \
@@ -116,8 +117,8 @@ class _Harness(torch.nn.Module):
         neuron_config = NeuronConfig(
             on_device_sampling_config=None,
             mixed_batching=variant != "split",
-            mixed_shared_projections=variant == "shared",
-            mixed_sequence_parallel=variant == "sp",
+            mixed_shared_projections=variant in ("shared", "shared_sp"),
+            mixed_sequence_parallel=variant in ("sp", "shared_sp"),
         )
         self.model = LlamaForCausalLM.from_configs(hf_config, neuron_config)
         self.model.load_weights(checkpoint_path, torch.device("cpu"), None)
@@ -291,7 +292,7 @@ def _run(executor, *args):
 
 
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("variant", ["split", "shared", "sp"])
+@pytest.mark.parametrize("variant", ["split", "shared", "sp", "shared_sp"])
 @pytest.mark.parametrize("shape", ["chunk_and_decode", "chunk_only"])
 @pytest.mark.parametrize(
     "case",
@@ -311,8 +312,6 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, s
 
     if not envs.VLLM_NEURON_CPU_MODE:
         pytest.skip("runs the CPU fallback paths (VLLM_NEURON_CPU_MODE=1)")
-    if case == "cached_prefix_flash" and variant == "shared":
-        pytest.skip("mixed_shared_projections does not take prefill_prefix_flash")
 
     torch.manual_seed(1)
     tokens_a = torch.randint(1, 512, (PROMPT_A,), dtype=torch.int32)
