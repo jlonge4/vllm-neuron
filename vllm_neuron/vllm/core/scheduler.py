@@ -356,6 +356,7 @@ class NeuronScheduler(Scheduler):
                 cfg.mixed_chunk_buckets,
                 vllm_config.scheduler_config.long_prefill_token_threshold,
                 block_size,
+                segmented=cfg.mixed_segmented_variants,
             )
             if self.mixed_batching
             else []

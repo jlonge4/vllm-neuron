@@ -2048,6 +2048,7 @@ class NeuronModelRunnerV2:
                 neuron_cfg_dict.get("mixed_chunk_buckets"),
                 self.vllm_config.scheduler_config.long_prefill_token_threshold,
                 self.vllm_config.cache_config.block_size,
+                segmented=bool(neuron_cfg_dict.get("mixed_segmented_variants", True)),
             )
         return NeuronConfig.from_dict(neuron_cfg_dict)
 

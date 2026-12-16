@@ -346,6 +346,55 @@ def test_every_chunk_starts_on_a_block(model_dir, scheduler_cls, prompt_lens):
         assert sum(r[2] for (r, _) in prefill_rows if r[0] == req_id) == prompt_len
 
 
+def test_c992_needs_first_segment_only_chunks():
+    """C = 992 (not a multiple of the 128 Q tile) is valid only without segmented variants."""
+    from vllm_neuron.utils.bucket_utils import resolve_mixed_chunk_buckets
+
+    assert resolve_mixed_chunk_buckets([992], 992, BLOCK_SIZE, segmented=False) == [992]
+    with pytest.raises(ValueError, match="Q tile"):
+        resolve_mixed_chunk_buckets([992], 992, BLOCK_SIZE, segmented=True)
+    # The KV block rule holds either way: 1000 is not a multiple of 32.
+    for segmented in (False, True):
+        with pytest.raises(ValueError, match="KV block"):
+            resolve_mixed_chunk_buckets([1000], 1000, BLOCK_SIZE, segmented=segmented)
+
+
+@pytest.mark.parametrize(
+    "prompt_lens",
+    [(1000, 777, 2049, 3500), (33, 545, 1024, 1500), (3999, 129, 640)],
+)
+def test_c992_chunks_never_start_inside_a_block(model_dir, scheduler_cls, prompt_lens):
+    """With C = 992 and first-segment-only mixed graphs, every chunk starts on a block.
+
+    992 is 31 blocks of 32. A mixed chunk is a first chunk of at most 992
+    tokens; the later chunks of a long prompt run as stock chunked prefill.
+    No chunk may start inside a KV block.
+    """
+    scheduler = _make_scheduler(
+        model_dir,
+        mixed=True,
+        scheduler_cls=scheduler_cls,
+        long_prefill_token_threshold=992,
+        neuron_config={"mixed_chunk_buckets": [992], "mixed_segmented_variants": False},
+    )
+    arrivals = {0: [("d0", 50, 600)], 1: [("d1", 70, 600)]}
+    for i, prompt_len in enumerate(prompt_lens):
+        arrivals[3 + 4 * i] = [(f"p{i + 2}", prompt_len, 40)]
+    trace = _run(scheduler, arrivals, num_steps=60)
+    prefill_rows = [(r, len(rows)) for rows, _, _, _ in trace for r in rows if r[4]]
+    assert prefill_rows, "no prefill was scheduled"
+    num_mixed = 0
+    for (req_id, start, num_tokens, padded, _), num_rows in prefill_rows:
+        assert start % BLOCK_SIZE == 0, (req_id, start)
+        if num_rows > 1 and padded == 992:
+            num_mixed += 1
+            assert start == 0 and num_tokens <= 992, (req_id, start, num_tokens)
+    assert num_mixed > 0
+    for i, prompt_len in enumerate(prompt_lens):
+        req_id = f"p{i + 2}"
+        assert sum(r[2] for (r, _) in prefill_rows if r[0] == req_id) == prompt_len
+
+
 def test_lone_prompt_prefills_as_stock(model_dir, scheduler_cls):
     """With no decode running, a prompt takes one stock prefill step."""
     mixed = _make_scheduler(model_dir, mixed=True, scheduler_cls=scheduler_cls)

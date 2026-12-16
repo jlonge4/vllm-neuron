@@ -742,12 +742,17 @@ def resolve_mixed_chunk_buckets(
     configured: Any,
     long_prefill_token_threshold: int,
     block_size: int,
+    segmented: bool = True,
 ) -> list[int]:
     """Validate the chunk sizes of the mixed prefill and decode graphs.
 
     A mixed step runs one prefill chunk of ``C`` padded tokens and the running
-    decode rows in one graph. The chunk goes through the segmented attention
-    kernel, so ``C`` must be a multiple of the kernel Q tile (128). Each chunk
+    decode rows in one graph. A chunk after a cached prefix goes through the
+    segmented attention kernel, so with segmented variants ``C`` must be a
+    multiple of the kernel Q tile (128). Without them (``segmented`` False)
+    every mixed chunk is a first segment and runs flash attention, which takes
+    any length, so ``C`` can be, for example, 992: with up to 32 decode rows
+    the C + B rows then fit 1024, the MLP row tile limit. Each chunk
     after the first starts where the previous one ended, so ``C`` must also be
     a multiple of the KV block size: the segmented kernel gives wrong output
     without an error when a chunk starts inside a block. The scheduler caps a
@@ -758,6 +763,8 @@ def resolve_mixed_chunk_buckets(
         configured: ``neuron_config.mixed_chunk_buckets``, or None.
         long_prefill_token_threshold: The scheduler's per-request chunk cap.
         block_size: The KV cache block size.
+        segmented: Whether mixed graphs for chunks after a cached prefix
+            (segmented attention) are compiled (``mixed_segmented_variants``).
 
     Returns:
         The ascending chunk sizes.
@@ -770,6 +777,8 @@ def resolve_mixed_chunk_buckets(
         [512]
         >>> resolve_mixed_chunk_buckets([256, 512], 512, 32)
         [256, 512]
+        >>> resolve_mixed_chunk_buckets([992], 992, 32, segmented=False)
+        [992]
     """
     if not long_prefill_token_threshold or long_prefill_token_threshold <= 0:
         raise ValueError(
@@ -787,7 +796,7 @@ def resolve_mixed_chunk_buckets(
             f"mixed_chunk_buckets must be strictly ascending, got {buckets}"
         )
     for bucket in buckets:
-        if bucket % _ATTENTION_KERNEL_PMAX:
+        if segmented and bucket % _ATTENTION_KERNEL_PMAX:
             raise ValueError(
                 f"mixed chunk bucket {bucket} is not a multiple of "
                 f"{_ATTENTION_KERNEL_PMAX}, the segmented attention Q tile."
