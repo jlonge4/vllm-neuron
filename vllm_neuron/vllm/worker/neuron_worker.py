@@ -2221,18 +2221,14 @@ class NeuronWorker(WorkerBase):
         effective_kv_buckets = (
             kv_segment_size_buckets if kv_segment_size_buckets else [0]
         )
-        # A first-segment prefill step runs the full-prefill graph of its
-        # bucket (see NeuronConfig.prefill_first_segment_flash), so compile
-        # and warm it next to the segmented graphs.
-        first_segment_flash = getattr(
-            self.model_runner, "first_segment_flash_enabled", None
-        )
-        if (
-            first_segment_flash is not None
-            and first_segment_flash() is True
-            and 0 not in effective_kv_buckets
-        ):
-            effective_kv_buckets = [*effective_kv_buckets, 0]
+        # The V2 runner resolves the segment values itself: prior buckets with
+        # NeuronConfig.prefill_prefix_flash, and the full-prefill graph (0) of
+        # a first segment with NeuronConfig.prefill_first_segment_flash.
+        segment_buckets = getattr(self.model_runner, "prefill_segment_buckets", None)
+        if callable(segment_buckets):
+            resolved = segment_buckets()
+            if isinstance(resolved, list):
+                effective_kv_buckets = resolved
         return num_batched_tokens_buckets, effective_kv_buckets
 
     def _build_trace_job(

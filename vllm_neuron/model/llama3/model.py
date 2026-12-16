@@ -1135,6 +1135,26 @@ class LlamaAttention(nn.Module):
                 dcp_group=self.dcp_group,
                 scale=self.scaling,
             )
+        elif kv_segment_size and attn_metadata[layer_name].get("prefix_flash"):
+            # NeuronConfig.prefill_prefix_flash: one attention_cte pass over
+            # the cached prefix (gathered from the paged cache, static prior
+            # bucket kv_segment_size, masked to cached_seq_len) plus the
+            # causal chunk, read back from the slots the qkv kernel wrote.
+            if kv_is_fp8:
+                raise NotImplementedError(
+                    "prefill_prefix_flash supports a bf16 KV cache only"
+                )
+            attn_output = NF.prefix_flash_attention(
+                q,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_table=block_table,
+                slot_mapping=slot_mapping_clamped,
+                cached_seq_len=cached_seq_len,
+                prior_len=kv_segment_size,
+                scale=self.scaling,
+                tp_out=True,
+            )  # [Nh, Dh, T]
         elif kv_segment_size:
             # K/V cache write was folded into the qkv kernel above; just
             # attend over the cache segments here.

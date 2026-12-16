@@ -4028,6 +4028,9 @@ class NeuronModelRunnerV2:
             slot_mappings=model_input.slot_mappings,
             swa_kv_pos_offsets=model_input.swa_kv_pos_offsets,
             recurrent_metadata=model_input.recurrent_metadata,
+            prefix_flash=bool(
+                model_input.is_prefill and self.prefix_flash_enabled()
+            ),
         )
         return metadata
 
@@ -6206,9 +6209,7 @@ class NeuronModelRunnerV2:
                 f"prefill bucket {bucket_size} is not configured; expected one of "
                 f"{config.num_batched_tokens_buckets}"
             )
-        segment_buckets = config.kv_segment_size_buckets or [0]
-        if self.first_segment_flash_enabled():
-            segment_buckets = [0, *segment_buckets]
+        segment_buckets = self.prefill_segment_buckets()
         if kv_segment_size not in segment_buckets:
             raise ValueError(
                 f"KV segment size {kv_segment_size} is not configured; expected one of "
@@ -6237,6 +6238,58 @@ class NeuronModelRunnerV2:
             and not self._dp_collectives_active()
         )
 
+    def prefix_flash_enabled(self) -> bool:
+        """Whether a prefill chunk after a cached prefix runs prefix flash attention.
+
+        Needs segmented prefill and no cross-DP collectives, as
+        ``first_segment_flash_enabled``. See
+        ``NeuronConfig.prefill_prefix_flash``.
+        """
+        return bool(
+            getattr(self.neuron_config, "prefill_prefix_flash", False)
+            and self.kv_segment_size
+            and not self._dp_collectives_active()
+        )
+
+    def prefix_prior_buckets(self) -> list[int]:
+        """The static prior lengths of the prefix flash graphs, ascending.
+
+        ``NeuronConfig.prefix_prior_buckets`` when set, else the multiples of
+        the largest prefill bucket (the chunk size: chunked prefixes are
+        multiples of it) up to ``max_model_len - 1``.
+        """
+        config = self.neuron_config
+        if getattr(config, "prefix_prior_buckets", None):
+            return list(config.prefix_prior_buckets)
+        chunk = max(config.num_batched_tokens_buckets)
+        max_prior = max(self.max_model_len - 1, 1)
+        return [chunk * k for k in range(1, -(-max_prior // chunk) + 1)]
+
+    def prefix_prior_bucket(self, cached: int) -> int:
+        """The smallest prior bucket that holds a cached prefix of ``cached`` tokens."""
+        for bucket in self.prefix_prior_buckets():
+            if bucket >= cached:
+                return bucket
+        raise RuntimeError(
+            f"cached prefix {cached} exceeds the largest prefix prior bucket "
+            f"{self.prefix_prior_buckets()[-1]}; extend prefix_prior_buckets"
+        )
+
+    def prefill_segment_buckets(self) -> list[int]:
+        """The KV segment values of the prefill graphs to compile.
+
+        The configured segment buckets, or the prior buckets with
+        ``prefill_prefix_flash``, plus 0 (flash) with
+        ``prefill_first_segment_flash``.
+        """
+        if self.prefix_flash_enabled():
+            buckets = self.prefix_prior_buckets()
+        else:
+            buckets = list(self.neuron_config.kv_segment_size_buckets or [0])
+        if self.first_segment_flash_enabled() and 0 not in buckets:
+            buckets = [*buckets, 0]
+        return buckets
+
     def prefill_segment_size(self, num_computed) -> int:
         """The KV segment size of a prefill step whose rows start at ``num_computed``.
 
@@ -6259,6 +6312,8 @@ class NeuronModelRunnerV2:
         counts = [num_computed] if isinstance(num_computed, int) else num_computed
         if all(int(c) == 0 for c in counts) and self.first_segment_flash_enabled():
             return 0
+        if self.prefix_flash_enabled():
+            return self.prefix_prior_bucket(max(int(c) for c in counts))
         return self.kv_segment_size
 
     def _dp_collectives_active(self) -> bool:
@@ -6940,9 +6995,11 @@ class NeuronModelRunnerV2:
             kv_segment_size = self.prefill_segment_size(num_computed[:num_active].tolist())
             # V2 adds a resumed request to scheduled_new_reqs. A new prefill row
             # thus starts at a prefix-cache or KV-connector hit.
+            # Prefix flash attention masks the prefix by its length, so a
+            # start inside a block is fine there.
             self._check_segmented_prefill_start(
                 int(num_computed[0]),
-                kv_segment_size,
+                0 if self.prefix_flash_enabled() else kv_segment_size,
             )
             decode_ctx_bucket = None
         else:

@@ -244,6 +244,17 @@ class NeuronConfig:
     # a mixed step uses for its chunk. Off by default: one more graph per
     # prefill bucket.
     prefill_first_segment_flash: bool = False
+    # With segmented prefill on, run a prefill chunk after a cached prefix as
+    # one attention_cte pass over the prefix (gathered from the paged cache)
+    # plus the causal chunk, instead of attention_segmented_cte. The prefix
+    # length is static per graph: each prefill bucket gets one graph per
+    # prior bucket, and a step takes the smallest prior bucket that holds its
+    # cached prefix. bf16 KV cache only. Off by default.
+    prefill_prefix_flash: bool = False
+    # The prior buckets of prefill_prefix_flash, each a positive multiple of
+    # the KV block size. None gives the multiples of the largest prefill
+    # bucket (the chunk) up to max_model_len - 1.
+    prefix_prior_buckets: list[int] | None = None
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -339,6 +350,8 @@ class NeuronConfig:
             prefill_first_segment_flash=config_dict.get(
                 "prefill_first_segment_flash", False
             ),
+            prefill_prefix_flash=config_dict.get("prefill_prefix_flash", False),
+            prefix_prior_buckets=config_dict.get("prefix_prior_buckets"),
         )
 
     def __post_init__(self):
@@ -429,6 +442,22 @@ class NeuronConfig:
                 "prefill_first_segment_flash must be a boolean, got "
                 f"{self.prefill_first_segment_flash!r}"
             )
+        if not isinstance(self.prefill_prefix_flash, bool):
+            raise TypeError(
+                "prefill_prefix_flash must be a boolean, got "
+                f"{self.prefill_prefix_flash!r}"
+            )
+        if self.prefix_prior_buckets is not None:
+            buckets = list(self.prefix_prior_buckets)
+            if not buckets or not all(
+                isinstance(b, int) and not isinstance(b, bool) and b > 0
+                for b in buckets
+            ):
+                raise ValueError(
+                    "prefix_prior_buckets must be a non-empty list of positive "
+                    f"integers, got {self.prefix_prior_buckets!r}"
+                )
+            self.prefix_prior_buckets = sorted(set(buckets))
         if self.mixed_chunk_buckets is not None:
             if not self.mixed_batching:
                 raise ValueError(

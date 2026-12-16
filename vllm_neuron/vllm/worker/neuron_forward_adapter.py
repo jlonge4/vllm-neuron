@@ -94,6 +94,7 @@ def build_attention_metadata(
     slot_mappings: "Sequence[torch.Tensor] | None" = None,
     swa_kv_pos_offsets: "Sequence[torch.Tensor | None] | None" = None,
     recurrent_metadata: "Sequence[dict[str, torch.Tensor] | None] | None" = None,
+    prefix_flash: bool = False,
 ) -> dict[str, dict]:
     """Build per-layer metadata for attention and recurrent model execution.
 
@@ -126,6 +127,9 @@ def build_attention_metadata(
             position IDs so the causal mask is computed in the trimmed frame.
         recurrent_metadata: Optional recurrent transition tensors per group.
             Attention groups have ``None`` entries.
+        prefix_flash: With a positive ``kv_segment_size``, mark the step for
+            ``prefix_flash_attention``; ``kv_segment_size`` is then its prior
+            bucket.
 
     Returns:
         A mapping from layer name to its group's shared metadata dictionary,
@@ -161,6 +165,10 @@ def build_attention_metadata(
         if kv_segment_size:
             per_layer["cached_seq_len"] = cached_seq_len
             per_layer["kv_segment_size"] = kv_segment_size
+            if prefix_flash:
+                # kv_segment_size is then the static prior bucket of
+                # prefix_flash_attention (NeuronConfig.prefill_prefix_flash).
+                per_layer["prefix_flash"] = True
         if recurrent_metadata is not None:
             transition_metadata = recurrent_metadata[group_idx]
             if transition_metadata is not None:

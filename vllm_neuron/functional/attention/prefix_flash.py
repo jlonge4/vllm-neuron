@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Prefix flash attention: one attention_cte pass over a paged cached prefix
+plus the causal chunk.
+
+Segmented prefill (``attention_segmented_cte``) reads the cached prefix block
+by block inside the kernel, one small DMA per block and head, and merges the
+segments with ``attention_reduce``. This path instead gathers the prefix from
+the paged cache in XLA at block granularity and runs ``attention_cte`` once,
+with the prefix as ``k_prior`` / ``v_prior`` and ``prior_used_len`` set to the
+cached length. The prior length is static (the graph's prior bucket); the
+cached length masks the rest at run time, so it needs no block alignment.
+"""
+
+from typing import Optional
+
+import torch
+from torch import Tensor
+
+from vllm_neuron.functional.attention.attention_cte import flash_attention
+
+
+def gather_paged_prior(
+    cache: Tensor, block_table: Tensor, prior_len: int, cached_seq_len: Tensor
+) -> Tensor:
+    """Gather the first ``prior_len`` positions of one sequence from a paged cache.
+
+    Args:
+        cache: Paged cache ``[num_blocks, num_kv_heads, block_size, D]``.
+        block_table: Block table ``[1, max_blocks]`` (or ``[max_blocks]``).
+        prior_len: Static prior length, a multiple of ``block_size``.
+        cached_seq_len: The cached prefix length, any shape with one element.
+
+    Returns:
+        ``[num_kv_heads, prior_len, D]``. Positions at or past the cached
+        length are zero, so stale or unwritten blocks cannot reach the output
+        through ``0 * inf``.
+    """
+    num_blocks, nkv, block_size, d = cache.shape
+    assert prior_len % block_size == 0, (prior_len, block_size)
+    nb = prior_len // block_size
+    idx = block_table.reshape(-1)[:nb].to(torch.long).clamp(0, num_blocks - 1)
+    prior = cache.index_select(0, idx)  # [nb, nkv, bs, d]
+    prior = prior.permute(1, 0, 2, 3).reshape(nkv, prior_len, d)
+    pos = torch.arange(prior_len, device=cache.device).view(1, prior_len, 1)
+    keep = pos < cached_seq_len.reshape(1, 1, 1).to(pos.dtype)
+    return torch.where(keep, prior, torch.zeros_like(prior))
+
+
+def gather_paged_slots(cache: Tensor, slot_mapping: Tensor) -> Tensor:
+    """Read the tokens at ``slot_mapping`` from a paged cache.
+
+    Args:
+        cache: Paged cache ``[num_blocks, num_kv_heads, block_size, D]``.
+        slot_mapping: ``[T]`` slots, already clamped into the cache.
+
+    Returns:
+        ``[num_kv_heads, T, D]``.
+    """
+    block_size = cache.shape[2]
+    slots = slot_mapping.reshape(-1).to(torch.long)
+    return cache[slots // block_size, :, slots % block_size, :].permute(1, 0, 2)
+
+
+def prefix_flash_attention(
+    q: Tensor,
+    k_cache: Tensor,
+    v_cache: Tensor,
+    block_table: Tensor,
+    slot_mapping: Tensor,
+    cached_seq_len: Tensor,
+    prior_len: int,
+    scale: Optional[float] = None,
+    k: Optional[Tensor] = None,
+    v: Optional[Tensor] = None,
+    tp_out: bool = True,
+) -> Tensor:
+    """Causal attention of a chunk over its paged cached prefix and itself.
+
+    The chunk's own K/V come from ``k`` / ``v`` when given, else they are read
+    back from the cache at ``slot_mapping`` (the qkv kernel wrote them there).
+    Padded chunk rows (past the real tail) give garbage rows that the caller
+    drops; causality keeps them out of the real rows.
+
+    Works on any row count T (a stock prefill chunk, or the C chunk rows of a
+    mixed step). One sequence per call.
+
+    Args:
+        q: ``[Nh, T, D]`` queries of this rank's heads (RoPE applied).
+        k_cache: Paged K cache ``[num_blocks, Nkv, block_size, D]`` (bf16).
+        v_cache: Paged V cache, same shape.
+        block_table: ``[1, max_blocks]`` block table of the sequence.
+        slot_mapping: ``[T]`` cache slots of the chunk tokens, clamped in range.
+        cached_seq_len: Cached prefix length (one element, int).
+        prior_len: Static prior bucket, >= cached_seq_len, a multiple of the
+            block size.
+        scale: Softmax scale. Default ``1 / sqrt(D)``.
+        k: Optional ``[Nkv, T, D]`` chunk keys.
+        v: Optional ``[Nkv, T, D]`` chunk values.
+        tp_out: Output ``[Nh, D, T]`` when True, else ``[Nh, T, D]``.
+
+    Returns:
+        Attention output in the ``tp_out`` layout.
+    """
+    if k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise NotImplementedError("prefix_flash_attention supports a bf16 KV cache only")
+    if k is None:
+        k = gather_paged_slots(k_cache, slot_mapping)
+    if v is None:
+        v = gather_paged_slots(v_cache, slot_mapping)
+    k_prior = gather_paged_prior(k_cache, block_table, prior_len, cached_seq_len)
+    v_prior = gather_paged_prior(v_cache, block_table, prior_len, cached_seq_len)
+    prior_used_len = cached_seq_len.reshape(1).to(torch.float32)
+    return flash_attention(
+        q,
+        k.to(q.dtype),
+        v.to(q.dtype),
+        scale=scale,
+        causal_mask=True,
+        tp_q=True,
+        tp_k=True,
+        tp_out=tp_out,
+        k_prior=k_prior.to(q.dtype),
+        v_prior=v_prior.to(q.dtype),
+        prior_used_len=prior_used_len,
+        allow_vector_exp=False,
+    )
