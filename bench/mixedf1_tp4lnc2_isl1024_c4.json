@@ -4,7 +4,6 @@
  "backend": "vllm",
  "label": null,
  "model_id": "NousResearch/Hermes-3-Llama-3.1-8B",
- "tokenizer_id": "NousResearch/Hermes-3-Llama-3.1-8B",
  "num_prompts": 32,
  "request_rate": "inf",
  "burstiness": 1.0,

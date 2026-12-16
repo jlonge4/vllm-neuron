@@ -159,3 +159,207 @@ instructions and reads 0.50 GB and writes 0.002 GB.
 
 The before and after NEFFs are paired by their input shapes. D5b has no device profile,
 so its executed counts and HBM bytes were not captured.
+
+## SP mixed step and C=992, 2-layer and 4-layer A/B at c182df8
+
+Each arm ran on its own device slot, with a fresh compile and host load 30-39.
+Step times are system-trace device medians on pcore 0, n=11.
+The NEFF code hash is the sha256 of the NEFF payload without the debug_info files.
+Every mixed NEFF in every arm differs from base.
+Decode and prefill NEFF hashes match across arms.
+
+| arm | mixed L2 us | mixed L4 us | per layer us | change per layer us |
+|---|---|---|---|---|
+| base (Fix 1) | 5122 | 8907 | 1893 | 0 |
+| mixed_sequence_parallel | 4567 | 7893 | 1663 | -230 |
+| C=992, no segmented variants | 4648 | 7870 | 1611 | -282 |
+| both | 4300 | 7441 | 1571 | -322 |
+
+Rows from the L2 device profile, whole exec (2 layers), floors at 128 TF/s and 622 GB/s:
+
+| row | base | SP | C=992 | both | prefill alone |
+|---|---|---|---|---|---|
+| model.py us | 634 | 282 | 482 | 351 | 150 |
+| model.py HBM MB | 125 | 58.5 | 90 | 58 | 11 |
+| mlp_cte us | 1810 | 1806 | 1461 | 1457 | 1457 |
+
+SP removes about half of the model.py row: the residual adds and RMSNorm now run on rows / TP.
+C=992 removes the whole MLP excess: 498 rows per pcore fit in 4 subtiles of 128 instead of 5.
+With C=992, a 1024-token prompt takes two steps.
+The 32-token tail runs on the 1024 prefill NEFF (4.6 ms at 2 layers).
+At ISL 3500 the step count is 4 either way.
+Outcome: keep both, and build them at 32 layers next.
+Still open: in the combined arm the model.py row is 69 us worse than with SP alone.
+
+## C=896 + SP, and T9 (shared projections) on top of it, 2-layer and 4-layer at c182df8 and d45de68
+
+C=992 needs mixed_segmented_variants=false.
+In that mode every chunk after the first runs as a stock prefill step with the decodes held back.
+C=896 is a multiple of 128, so segmented graphs stay valid and every chunk runs mixed.
+A 1024-token drive prompt takes a first-segment chunk of 896 and a continuation chunk of 128, padded to 896.
+Times are system-trace device medians on pcore 0, n=11.
+Every mixed NEFF differs from base by code hash; the lists are kept per slot on the box.
+
+| arm | first chunk L2 / L4 us | per layer | continuation L2 / L4 us | per layer |
+|---|---|---|---|---|
+| C=896 + SP | 4403 / 7335 | 1466 | 5684 / 10125 | 2221 |
+| C=896 + SP + T9 | 4493 / 7393 | 1450 | 5844 / 10356 | 2256 |
+| C=992 + SP (no continuation) | 4300 / 7441 | 1571 | n/a | n/a |
+| prefill alone (same slots) | 4029-4099 / 6860-6999 | 1416-1450 | n/a | n/a |
+
+T9 is neutral: -16 us/layer on the first chunk and +35 us/layer on the continuation chunk.
+Its fixed cost is +90 us. Not kept.
+The continuation chunk costs 755 us/layer more than the first chunk.
+In the L2 device profile, attention_segmented_cte takes 857 us (floor 37 us).
+attention_cte takes 488 us against 191 us, attention_reduce 128 us, fused_segmented_attention 79 us, and the xla bucket +323 us.
+For ISL 3500, three of the four chunks are continuation chunks, so this is now the largest mixed-step item.
+
+## Final results: stock A vs Fix 1 vs C=896+SP vs combined-v1 (32 layers)
+
+Arms and what each contains:
+
+| arm | commit | D5b (fused decode RMSNorm) | N1 (128-wide final RMSNorm) | D1 (first segment on the flash graph) | SP | chunk |
+|---|---|---|---|---|---|---|
+| stock A | 31403d8 (upstream) | no | no | n/a | no | no chunking, prefill buckets up to 4096 (bench3) or 8320 (hc) |
+| Fix 1 | 7d9c16a (bench3), fb0ae33 (hc) | 7d9c16a no, fb0ae33 yes | no | no | no | [1024, 4096] (bench3), [1024, 8192] (hc) |
+| C=896+SP | c182df8 | yes | no | no | yes | 896 |
+| combined-v1 | f8c2df0 | yes | yes | yes | yes | 896 (bench3), see hc note |
+
+The stock arm does not contain D5b or N1, so part of the TPOT gain below is not from mixed batching.
+At c=1 nothing mixes, so the c=1 TPOT gap is the decode-graph change alone:
+- 9.34 ms (stock A and Fix 1 7d9c16a, no D5b) to 8.50 ms (C=896+SP, D5b) is -0.84 ms. D5b predicted -0.8 ms.
+- 8.50 ms to 8.51 ms (combined-v1, adds N1) is 0. N1 does not move TPOT at 32 layers.
+- At c=4 and c=8 the TPOT gain over stock is 0.4 to 0.9 ms, about the same as the c=1 D5b gain, so mixed batching itself is TPOT-neutral at bench3 concurrency.
+- In the hc matrix, at 8192/1024/1, stock A 9.92 ms vs fb0ae33 9.35 ms is the same D5b gain.
+
+Bench method: `vllm bench serve`, random prompts, `--ignore-eos`, at least 32 requests per cell.
+Every bench ran with the share gate: bench CPUs below 50% busy over 10 s and no compiler on them.
+The JSON notes record the share CPUs and the busy fraction at start and end.
+ITL p99 and max come from the per-token itls arrays before they were dropped from the JSON.
+Fix 1 7d9c16a ran before the itls arrays were kept, so its ITL max is n/a.
+
+### bench3 (OSL 512)
+
+| cell | arm | TTFT p50 / p90 / p99 ms | TPOT p90 ms | ITL p99 ms | ITL max ms | tok/s |
+|---|---|---|---|---|---|---|
+| isl1024 c1 | stock A 31403d8 | 61.3 / 62.5 / 62.8 | 9.34 | 12.6 | 41.6 | 105.8 |
+| isl1024 c1 | Fix 1 7d9c16a | 65.6 / 66.9 / 67.6 | 9.34 | 12.8 | n/a | 105.8 |
+| isl1024 c1 | C=896+SP c182df8 | 64.0 / 64.3 / 65.3 | 8.50 | 8.6 | 9.0 | 116.1 |
+| isl1024 c1 | combined-v1 f8c2df0 | 59.8 / 60.3 / 61.1 | 8.51 | 8.7 | 10.6 | 116.2 |
+| isl1024 c4 | stock A 31403d8 | 157.8 / 209.5 / 247.1 | 10.93 | 14.0 | 159.2 | 369.1 |
+| isl1024 c4 | Fix 1 7d9c16a | 160.9 / 233.2 / 252.5 | 10.65 | 13.7 | n/a | 370.3 |
+| isl1024 c4 | C=896+SP c182df8 | 252.5 / 316.4 / 400.9 | 10.01 | 9.9 | 74.3 | 389.1 |
+| isl1024 c4 | combined-v1 f8c2df0 | 242.8 / 316.4 / 399.9 | 10.10 | 10.1 | 74.3 | 386.2 |
+| isl1024 c8 | stock A 31403d8 | 239.0 / 396.8 / 422.1 | 12.06 | 14.8 | 384.6 | 655.7 |
+| isl1024 c8 | Fix 1 7d9c16a | 194.4 / 251.6 / 474.2 | 12.11 | 15.3 | n/a | 650.5 |
+| isl1024 c8 | C=896+SP c182df8 | 258.1 / 322.3 / 860.2 | 11.66 | 74.0 | 75.9 | 669.1 |
+| isl1024 c8 | combined-v1 f8c2df0 | 257.9 / 321.9 / 848.3 | 11.73 | 74.1 | 75.5 | 665.5 |
+| isl3500 c1 | stock A 31403d8 | 194.2 / 196.3 / 197.8 | 9.54 | 12.6 | 55.3 | 102.3 |
+| isl3500 c1 | Fix 1 7d9c16a | 200.1 / 201.9 / 203.1 | 9.40 | 12.9 | n/a | 102.3 |
+| isl3500 c1 | C=896+SP c182df8 | 198.1 / 200.1 / 201.2 | 8.53 | 8.7 | 9.3 | 112.3 |
+| isl3500 c1 | combined-v1 f8c2df0 | 191.3 / 193.5 / 257.4 | 8.52 | 8.7 | 9.9 | 112.5 |
+| isl3500 c4 | stock A 31403d8 | 457.8 / 730.9 / 742.8 | 11.83 | 13.9 | 564.6 | 328.4 |
+| isl3500 c4 | Fix 1 7d9c16a | 547.3 / 662.8 / 798.6 | 12.00 | 14.2 | n/a | 321.1 |
+| isl3500 c4 | C=896+SP c182df8 | 523.1 / 524.3 / 977.4 | 11.13 | 73.4 | 86.9 | 341.1 |
+| isl3500 c4 | combined-v1 f8c2df0 | 523.7 / 524.3 / 969.3 | 11.09 | 73.3 | 87.9 | 342.3 |
+| isl3500 c8 | stock A 31403d8 | 853.4 / 1584.0 / 1607.2 | 14.82 | 15.3 | 1438.9 | 525.7 |
+| isl3500 c8 | Fix 1 7d9c16a | 885.0 / 980.5 / 1671.9 | 15.13 | 16.1 | n/a | 510.7 |
+| isl3500 c8 | C=896+SP c182df8 | 536.0 / 536.9 / 2044.3 | 14.43 | 87.9 | 88.6 | 529.9 |
+| isl3500 c8 | combined-v1 f8c2df0 | 536.2 / 537.2 / 2038.2 | 14.19 | 87.8 | 89.0 | 538.7 |
+
+The stock A and Fix 1 7d9c16a bench3 rows ran on a trn2.3xlarge.
+The C=896+SP and combined-v1 bench3 rows ran on 4 cores of a larger trn2 host with the same TP4 LNC2 layout and bench CPUs on the device's NUMA node.
+On that host, stock A at 1024/512/16 measured TPOT p90 13.72 ms and 1149 tok/s with and without compiles running on other CPUs (13.74 to 13.80 ms, 1142 to 1148 tok/s), so the share gate holds the bench steady.
+
+Readings, bench3:
+- combined-v1 matches C=896+SP within noise in every cell (TPOT within 0.25 ms, tok/s within 1.7%).
+- D1 helps TTFT at c=1: 1024 prompts 64.0 to 59.8 ms (stock A 61.3); 3500 prompts p50 198.1 to 191.3 ms (stock A 194.2).
+- Max ITL falls from 160 to 1439 ms (stock A, c=4 and c=8) to 74 to 89 ms. ITL p99 rises to 73 to 88 ms at c=8 and 3500/4, because more decode steps are mixed steps.
+- TTFT p99 is worse than stock A at c=8 (1024: 848 vs 422 ms; 3500: 2038 vs 1607 ms). The mixed path runs one chunk per step, and continuation chunks cost 755 us/layer more than first chunks.
+
+### High concurrency (hc) matrix
+
+Same config in all arms: max-num-seqs 128, max_model_len 9216, budget 8320, prefill buckets [512 ... 8320], decode B buckets [1 ... 128], decode context bucket 2048.
+All four arms ran on the larger trn2 host with the share gate.
+Fix 1 fb0ae33 has D5b. Its C=[1024,8192] arm has segmented variants off. Its C=1024 arm has them on.
+
+| cell | arm | TTFT p50 / p90 / p99 ms | TPOT p90 ms | ITL p99 ms | ITL max ms | tok/s |
+|---|---|---|---|---|---|---|
+| isl1024/osl512 c16 | stock A 31403d8 | 431.9 / 731.5 / 793.2 | 13.72 | 12.7 | 755.0 | 1149.4 |
+| isl1024/osl512 c16 | Fix 1 fb0ae33 C=[1024,8192] | 201.6 / 631.0 / 1010.6 | 13.24 | 66.7 | 69.4 | 1177.5 |
+| isl1024/osl512 c16 | Fix 1 fb0ae33 C=1024 | 200.6 / 636.5 / 1012.3 | 13.31 | 66.7 | 73.3 | 1174.0 |
+| isl1024/osl512 c16 | combined-v1 f8c2df0 C=896 | 250.8 / 1155.7 / 1864.4 | 14.11 | 75.7 | 76.0 | 1091.6 |
+| isl1024/osl512 c32 | stock A 31403d8 | 819.9 / 1424.6 / 1559.5 | 18.01 | 16.2 | 1517.8 | 1740.0 |
+| isl1024/osl512 c32 | Fix 1 fb0ae33 C=[1024,8192] | 205.0 / 1717.3 / 2101.0 | 17.11 | 68.0 | 70.1 | 1795.8 |
+| isl1024/osl512 c32 | Fix 1 fb0ae33 C=1024 | 206.1 / 1705.5 / 2092.1 | 17.11 | 68.0 | 72.7 | 1797.7 |
+| isl1024/osl512 c32 | combined-v1 f8c2df0 C=896 | 261.4 / 3200.6 / 3933.2 | 20.00 | 78.1 | 78.4 | 1520.0 |
+| isl1024/osl512 c64 | stock A 31403d8 | 1873.8 / 14247.9 / 14549.4 | 25.82 | 25.5 | 2235.9 | 1622.8 |
+| isl1024/osl512 c64 | Fix 1 fb0ae33 C=[1024,8192] | 1706.8 / 13158.3 / 14003.2 | 24.64 | 74.6 | 77.1 | 1700.3 |
+| isl1024/osl512 c64 | Fix 1 fb0ae33 C=1024 | 1708.1 / 13166.4 / 14015.3 | 24.67 | 74.6 | 89.2 | 1676.3 |
+| isl1024/osl512 c64 | combined-v1 f8c2df0 C=896 | 3166.8 / 15434.2 / 17037.5 | 28.38 | 82.3 | 84.0 | 1464.1 |
+| isl1024/osl512 c128 | stock A 31403d8 | 27278.8 / 28543.5 / 28846.2 | 25.66 | 24.1 | 2123.0 | 1634.1 |
+| isl1024/osl512 c128 | Fix 1 fb0ae33 C=[1024,8192] | 25559.9 / 26578.9 / 28280.6 | 24.65 | 74.6 | 77.6 | 1707.3 |
+| isl1024/osl512 c128 | Fix 1 fb0ae33 C=1024 | 25580.9 / 26577.7 / 28277.0 | 24.67 | 74.6 | 76.7 | 1706.3 |
+| isl1024/osl512 c128 | combined-v1 f8c2df0 C=896 | 29536.4 / 31371.3 / 34589.7 | 28.39 | 82.6 | 83.9 | 1474.6 |
+| isl8192/osl1024 c1 | stock A 31403d8 | 400.0 / 404.2 / 408.7 | 9.92 | 10.3 | 53.0 | 97.1 |
+| isl8192/osl1024 c1 | Fix 1 fb0ae33 C=[1024,8192] | 415.6 / 421.5 / 423.4 | 9.35 | 9.7 | 22.8 | 102.6 |
+| isl8192/osl1024 c1 | Fix 1 fb0ae33 C=1024 | 408.4 / 423.0 / 464.5 | 9.59 | 12.6 | 117.5 | 101.6 |
+| isl8192/osl1024 c1 | combined-v1 f8c2df0 C=896 | 394.4 / 397.4 / 398.8 | 9.33 | 9.5 | 26.8 | 103.0 |
+| isl8192/osl1024 c4 | stock A 31403d8 | 960.1 / 1524.5 / 1540.2 | 14.73 | 14.1 | 1155.1 | 264.8 |
+| isl8192/osl1024 c4 | Fix 1 fb0ae33 C=[1024,8192] | 1054.4 / 1671.6 / 1694.0 | 14.17 | 13.6 | 439.5 | 274.3 |
+| isl8192/osl1024 c4 | Fix 1 fb0ae33 C=1024 | 1062.6 / 1072.9 / 2034.3 | 14.67 | 84.4 | 115.1 | 260.1 |
+| isl8192/osl1024 c4 | combined-v1 f8c2df0 C=896 | 1201.6 / 1302.5 / 2520.3 | 14.98 | 91.9 | 117.3 | 252.1 |
+| isl8192/osl1024 c8 | stock A 31403d8 | 1719.7 / 3075.3 / 3120.9 | 22.43 | 20.5 | 2771.1 | 350.4 |
+| isl8192/osl1024 c8 | Fix 1 fb0ae33 C=[1024,8192] | 1732.1 / 2185.0 / 3189.3 | 20.40 | 19.2 | 454.3 | 382.9 |
+| isl8192/osl1024 c8 | Fix 1 fb0ae33 C=1024 | 1075.1 / 1096.7 / 4921.0 | 21.64 | 107.2 | 126.6 | 355.8 |
+| isl8192/osl1024 c8 | combined-v1 f8c2df0 C=896 | 1263.3 / 1286.5 / 6180.7 | 22.54 | 109.2 | 121.8 | 339.4 |
+| isl8192/osl1024 c16 | stock A 31403d8 | 3288.7 / 5854.1 / 6276.5 | 25.44 | 20.7 | 5919.7 | 611.2 |
+| isl8192/osl1024 c16 | Fix 1 fb0ae33 C=[1024,8192] | 1896.7 / 4257.7 / 6945.1 | 25.08 | 470.7 | 485.0 | 613.5 |
+| isl8192/osl1024 c16 | Fix 1 fb0ae33 C=1024 | 1103.8 / 6675.7 / 11033.7 | 27.76 | 120.2 | 123.9 | 550.9 |
+| isl8192/osl1024 c16 | combined-v1 f8c2df0 C=896 | 1289.0 / 8394.4 / 13809.2 | 29.79 | 121.9 | 124.3 | 510.6 |
+| isl8192/osl1024 c32 | stock A 31403d8 | 6455.5 / 11428.8 / 12601.3 | 40.97 | 32.3 | 12312.2 | 754.3 |
+| isl8192/osl1024 c32 | Fix 1 fb0ae33 C=[1024,8192] | 2194.9 / 12486.5 / 15594.1 | 43.08 | 547.4 | 562.9 | 715.9 |
+| isl8192/osl1024 c32 | Fix 1 fb0ae33 C=1024 | 1110.3 / 19707.5 / 24541.0 | 47.50 | 133.3 | 138.3 | 637.7 |
+| isl8192/osl1024 c32 | combined-v1 f8c2df0 C=896 | 1295.9 / 24537.2 / 30505.1 | 51.88 | 132.1 | 134.0 | 579.2 |
+
+Readings, hc:
+- Fix 1 C=[1024,8192] is +0.4 to +9.3% tok/s against stock A in every cell except 8192/1024/32 (-5.1%).
+- Fix 1 C=1024 matches that on the 1024 shape, but loses 10% and 16% against stock A at 8192/1024/16 and /32.
+- Both Fix 1 arms cut max ITL from up to 12.3 s (stock A) to 69 to 563 ms.
+- combined-v1 at C=896 loses tok/s against Fix 1 C=1024: 1024/512 by 7 to 15% (c32 1520 vs 1798), and 8192/1024 by 3 to 9% beyond c=1.
+- The cause is the chunk size, not the new code. A 1024-token prompt takes two mixed steps at C=896 (896, then 128 padded to 896) and one at C=1024. An 8192-token prompt takes 10 steps instead of 8, and 9 of them are continuation chunks.
+- combined-v1 still has the lowest c=1 TTFT and TPOT at 8192/1024 (394 ms, 9.33 ms), from D1 and D5b.
+- Outcome: C=896 is right for bench3-sized traffic with SP. At hc, C=1024 with segmented variants is better until the continuation chunk cost (Fix 2, flash over the paged prefix) is fixed.
+
+### Correctness
+
+| check | stock A 31403d8 | Fix 1 fb0ae33 | C=896+SP c182df8 | combined-v1 f8c2df0 (bench3 build) | combined-v1 f8c2df0 (hc build) |
+|---|---|---|---|---|---|
+| leak test (b4 vs b4 with stagger, 100 prompts, top-5 logprobs bit-identical) | 100/100 | 100/100 | 100/100 | 100/100 | 100/100 |
+| parity, 100 natural-language prompts vs stock A, c=4 / c=8, identical sequences | 100/100, 99/100 (stock A repeat) | n/a | 19/100, 22/100 | 18/100, 22/100 | 20/100, 24/100 |
+| T4: stock top-2 margin at the first divergent token, max (points above 0.25) | 0.125, 1 divergent point (stock A vs its repeat) | n/a | 0.438 (4 of 110) | 0.438 (5 of 114) | 0.500 (3 of 116) |
+| first-token logprob vs stock A, b4: median / mean / max abs delta, exact | | 0.000 / 0.009 / 0.267, 52 of 97 | 0.008 / 0.023 / 0.190, 9 of 94 | same as C=896+SP | same as C=896+SP |
+| first-token logprob vs stock A, b0 (no decodes): median / max abs delta | | 0.021 / 0.187 | 0.021 / 0.187 | 0.000 / 0.000, 100 of 100 | 0.000 / 0.000, 100 of 100 |
+| GSM8K, n=250, 5-shot, greedy | 0.740 | | 0.748 | 0.748 | |
+
+The stock A 95% binomial interval at n=250 is 0.686 to 0.794. Both mixed builds are inside it.
+With D1, a prefill step with no decodes is bit-identical to stock A: the first segment now runs on the same full-prefill flash graph.
+The remaining b4 logprob delta comes from the mixed step (batch shape and SP collective order), and N1 and D1 do not change it.
+The T4 C=896+SP margin histogram (110 points): 0 to 0.125: 57, 0.125: 44, 0.25: 5, 0.375: 3, 0.438: 1.
+
+### T4 threshold change
+
+The original T4 gate was "at least 90 of 100 identical, and every divergence on a stock margin of at most 0.25".
+Every mixed arm fails the identical-count part (18 to 24 of 100) and has 3 to 5 points with a stock margin above 0.25.
+Evidence that this is bf16 near-tie drift and not a bug:
+- The leak test is bit-identical in every build, so no cache state leaks between requests.
+- With D1, b0 prefill matches stock A exactly; the b4 delta has median 0.008 and max 0.19 nats.
+- The worst margins are at most 0.5 nats, and most divergences sit on margins at or below 0.125.
+- GSM8K accuracy is equal or higher (0.748 vs 0.740), inside the stock 95% interval.
+Changed gate, set by the coordinator: T4 margins are recorded and reported, and the quality gate is GSM8K n=250 within the stock 95% binomial interval.
+The leak test stays a hard gate at 100/100.
+
+### Files
+
+Scrubbed bench JSONs for every row above are in `bench/final/` (per-request arrays, texts and the tokenizer id dropped; ITL p99 and max kept in `notes`).
+`bench/final/gsm8k_*.json` hold the GSM8K accuracy for each arm, without texts.
