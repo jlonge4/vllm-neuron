@@ -2221,6 +2221,18 @@ class NeuronWorker(WorkerBase):
         effective_kv_buckets = (
             kv_segment_size_buckets if kv_segment_size_buckets else [0]
         )
+        # A first-segment prefill step runs the full-prefill graph of its
+        # bucket (see NeuronConfig.prefill_first_segment_flash), so compile
+        # and warm it next to the segmented graphs.
+        first_segment_flash = getattr(
+            self.model_runner, "first_segment_flash_enabled", None
+        )
+        if (
+            first_segment_flash is not None
+            and first_segment_flash() is True
+            and 0 not in effective_kv_buckets
+        ):
+            effective_kv_buckets = [*effective_kv_buckets, 0]
         return num_batched_tokens_buckets, effective_kv_buckets
 
     def _build_trace_job(
@@ -2737,14 +2749,6 @@ class NeuronWorker(WorkerBase):
                 else:
                     kv_seg_size_for_bucket = kv_seg_size
                 targets[(bucket_size, kv_seg_size_for_bucket)] = None
-        # A first-segment prefill step runs the full-prefill graph of its
-        # bucket (see NeuronConfig.prefill_first_segment_flash).
-        first_segment_flash = getattr(
-            self.model_runner, "first_segment_flash_enabled", None
-        )
-        if first_segment_flash is not None and first_segment_flash() is True:
-            for bucket_size in num_batched_tokens_buckets:
-                targets[(bucket_size, 0)] = None
         return list(targets)
 
     def _extract_graphs(
