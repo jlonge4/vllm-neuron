@@ -36,7 +36,7 @@ Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-pro
 | 8192/1024/c16 | mixed C=4096 | running | | | | | |
 | 8192/1024/c32 | vanilla (stock A) | 6672.1 / 11855.8 / 13085.2 | 41.38 | 30.8 | 12783.8 | 747.0 |  |
 | 8192/1024/c32 | stock + D5b | running | | | | | |
-| 8192/1024/c32 | mixed C=4096 | running | | | | | |
+| 8192/1024/c32 | mixed C=4096 | 1781.2 / 22181.8 / 27216.7 | 53.26 | 678.3 | 681.2 | 578.6 | -22.5% |
 
 ## 1024 / 512
 
