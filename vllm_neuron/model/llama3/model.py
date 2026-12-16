@@ -652,12 +652,14 @@ class LlamaAttention(nn.Module):
         Each part computes its partial O-proj output for this rank's heads;
         one all-reduce over the TP group sums both parts. <<<
 
-        Rows are ``[chunk (C) | decode (B)]``. The chunk runs the segmented
-        prefill core (qkv kernel with the in-kernel K/V write, then
-        ``attention_segmented_cte`` over the paged cache). The decode rows run
-        the decode core (``attention_block_tkg``, which writes their K/V in
-        place). The two write disjoint cache slots. ``C`` is a Python int, so
-        the slices are static.
+        Rows are ``[chunk (C) | decode (B)]``. The decode rows run first,
+        through the decode core (``attention_block_tkg``, which writes their
+        K/V in place). The chunk then runs the stock prefill core with its own
+        metadata: flash attention with the paged K/V write for a first
+        segment, or the qkv kernel with the in-kernel K/V write and
+        ``attention_segmented_cte`` after a cached prefix. The two parts write
+        disjoint cache slots, so the order does not change the result. ``C``
+        is a Python int, so the slices are static.
 
         Args:
             hidden_states: ``[C + B, H]`` normalized hidden states.
@@ -680,18 +682,24 @@ class LlamaAttention(nn.Module):
         meta = attn_metadata[layer_name]
         num_chunk_tokens = meta["mixed_num_chunk_tokens"]
         cos, sin = position_embeddings
-        chunk_out = self.forward_prefill(
-            hidden_states[:num_chunk_tokens],
-            positions[:num_chunk_tokens],
-            (cos[:num_chunk_tokens], sin[:num_chunk_tokens]),
-            meta["mixed_chunk"],
-            reduce_output=False,
-        )
+        # The decode rows run first. Each cache version then has one writer:
+        # the decode kernel writes the input cache, the chunk writes that
+        # result, and only the chunk attention reads the final version. With
+        # the chunk first, its segmented attention and the decode kernel both
+        # used the version the chunk wrote, and the compiler copied the whole
+        # cache of the layer to keep the version the attention reads.
         decode_out = self.forward_decode(
             hidden_states[num_chunk_tokens:],
             positions[num_chunk_tokens:],
             (cos[num_chunk_tokens:], sin[num_chunk_tokens:]),
             meta["mixed_decode"],
+            reduce_output=False,
+        )
+        chunk_out = self.forward_prefill(
+            hidden_states[:num_chunk_tokens],
+            positions[:num_chunk_tokens],
+            (cos[:num_chunk_tokens], sin[:num_chunk_tokens]),
+            meta["mixed_chunk"],
             reduce_output=False,
         )
         output = torch.cat(
