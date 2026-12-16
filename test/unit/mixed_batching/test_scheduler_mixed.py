@@ -353,10 +353,11 @@ def test_c992_needs_first_segment_only_chunks():
     assert resolve_mixed_chunk_buckets([992], 992, BLOCK_SIZE, segmented=False) == [992]
     with pytest.raises(ValueError, match="Q tile"):
         resolve_mixed_chunk_buckets([992], 992, BLOCK_SIZE, segmented=True)
-    # The KV block rule holds either way: 1000 is not a multiple of 32.
-    for segmented in (False, True):
-        with pytest.raises(ValueError, match="KV block"):
-            resolve_mixed_chunk_buckets([1000], 1000, BLOCK_SIZE, segmented=segmented)
+    # Without segmented variants the KV block rule still holds: 1000 is not a
+    # multiple of 32. (With them, 128 is a multiple of 32, so the Q tile rule
+    # implies it.)
+    with pytest.raises(ValueError, match="KV block"):
+        resolve_mixed_chunk_buckets([1000], 1000, BLOCK_SIZE, segmented=False)
 
 
 @pytest.mark.parametrize(
