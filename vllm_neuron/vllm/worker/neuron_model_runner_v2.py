@@ -6237,20 +6237,27 @@ class NeuronModelRunnerV2:
             and not self._dp_collectives_active()
         )
 
-    def prefill_segment_size(self, num_computed: int) -> int:
-        """The KV segment size of a prefill step whose row starts at ``num_computed``.
+    def prefill_segment_size(self, num_computed) -> int:
+        """The KV segment size of a prefill step whose rows start at ``num_computed``.
 
         The same rule as the chunk of a mixed step: segmented prefill only
         after a cached prefix, flash attention (0) for a first segment, when
-        ``prefill_first_segment_flash`` is on.
+        ``prefill_first_segment_flash`` is on. The flash graph has no prior
+        KV, so a step takes it only when every row is a first segment. A
+        step that mixes first segments with continuations stays segmented.
+        (Today a prefill step carries one row; this keeps the rule safe if
+        that changes.)
 
         Args:
-            num_computed: The prompt tokens before this step's chunk.
+            num_computed: The prompt tokens before this step's chunk, one
+                count per row (an int or a sequence of ints).
 
         Returns:
-            ``self.kv_segment_size``, or 0 for a first segment with the flag on.
+            ``self.kv_segment_size``, or 0 when every row is a first segment
+            and the flag is on.
         """
-        if num_computed == 0 and self.first_segment_flash_enabled():
+        counts = [num_computed] if isinstance(num_computed, int) else num_computed
+        if all(int(c) == 0 for c in counts) and self.first_segment_flash_enabled():
             return 0
         return self.kv_segment_size
 
@@ -6930,7 +6937,7 @@ class NeuronModelRunnerV2:
                 "total_num_scheduled_tokens",
             )
             row_bucket = 1
-            kv_segment_size = self.prefill_segment_size(int(num_computed[0]))
+            kv_segment_size = self.prefill_segment_size(num_computed[:num_active].tolist())
             # V2 adds a resumed request to scheduled_new_reqs. A new prefill row
             # thus starts at a prefix-cache or KV-connector hit.
             self._check_segmented_prefill_start(

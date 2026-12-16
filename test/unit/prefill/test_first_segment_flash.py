@@ -49,6 +49,21 @@ def test_prefill_segment_size(flag, kv, dp, num_computed, expected):
     assert NeuronModelRunnerV2.prefill_segment_size(r, num_computed) == expected
 
 
+@pytest.mark.parametrize(
+    "num_computed, expected",
+    [
+        ([0], 0),  # one first-segment row -> flash
+        ([0, 0], 0),  # every row a first segment -> flash
+        ([0, 512], 1024),  # mixed first segment and continuation -> segmented
+        ([512, 0], 1024),
+        ([512, 1024], 1024),  # all continuations -> segmented
+    ],
+)
+def test_prefill_segment_size_multi_row(num_computed, expected):
+    r = _runner(True)
+    assert NeuronModelRunnerV2.prefill_segment_size(r, num_computed) == expected
+
+
 def _worker(flag):
     runner = _runner(flag)
     runner.neuron_config.num_batched_tokens_buckets = [512, 1024]
