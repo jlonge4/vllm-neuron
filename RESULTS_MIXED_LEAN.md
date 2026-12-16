@@ -23,7 +23,7 @@ Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-pro
 | cell (ISL/OSL/conc) | arm | TTFT p50 / p90 / p99 ms | TPOT p90 ms | ITL p99 ms | ITL max ms | tok/s | tok/s vs vanilla |
 |---|---|---|---|---|---|---|---|
 | 8192/1024/c1 | vanilla (stock A) | 401.0 / 404.6 / 406.7 | 9.88 | 10.3 | 12.5 | 97.5 |  |
-| 8192/1024/c1 | stock + D5b | running | | | | | |
+| 8192/1024/c1 | stock + D5b | 392.7 / 397.9 / 402.8 | 9.29 | 9.6 | 29.5 | 103.5 | +6.2% |
 | 8192/1024/c1 | mixed C=4096 | running | | | | | |
 | 8192/1024/c4 | vanilla (stock A) | 961.6 / 1628.5 / 1650.8 | 14.81 | 14.1 | 1267.2 | 263.8 |  |
 | 8192/1024/c4 | stock + D5b | running | | | | | |
