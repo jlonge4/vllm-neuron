@@ -1,0 +1,105 @@
+diff --git a/vllm_neuron/model/llama3/model.py b/vllm_neuron/model/llama3/model.py
+index dd7bd8e..915768a 100644
+--- a/vllm_neuron/model/llama3/model.py
++++ b/vllm_neuron/model/llama3/model.py
+@@ -618,6 +618,8 @@ class LlamaAttention(nn.Module):
+                 position_embeddings,
+                 attn_metadata,
+                 adapter_ids,
++                ln_w=kwargs.get("ln_w"),
++                eps=kwargs.get("eps"),
+             )
+         else:
+             # >>> PARALLELISM: All-gather from SP before attention <<<
+@@ -1003,9 +1005,14 @@ class LlamaAttention(nn.Module):
+         attn_metadata: object,
+         adapter_ids: torch.Tensor | None = None,
+         reduce_output: bool = True,
++        ln_w: torch.Tensor | None = None,
++        eps: float | None = None,
+     ):
+         """Decode: fused megakernel for single-token generation.
+ 
++        ``ln_w`` (with ``eps``) fuses the pre-attention RMSNorm into the
++        kernel: the input is then the un-normalized residual stream.
++
+         >>> PARALLELISM: The megakernel handles TP internally. <<<
+         >>> PARALLELISM: With attention DP, Q/O are sharded across TP*attention DP. <<<
+ 
+@@ -1128,7 +1135,9 @@ class LlamaAttention(nn.Module):
+         output = NF.attention_decode(
+             X=X,
+             X_hidden_dim_actual=self.hidden_size,
+-            rmsnorm_X_enabled=False,
++            rmsnorm_X_enabled=ln_w is not None,
++            rmsnorm_X_eps=eps,
++            rmsnorm_X_gamma=ln_w.view(1, -1) if ln_w is not None else None,
+             W_qkv=self.qkv_proj_weight,
+             bias_qkv=None,
+             rmsnorm_QK_pre_rope_enabled=False,
+@@ -1491,6 +1500,21 @@ class LlamaDecoderLayer(nn.Module):
+                 adapter_ids,
+             )
+ 
++        layer_name = f"layers.{self.layer_idx}.self_attn"
++        if (
++            self._mlp_scheme is QuantScheme.NONE
++            and self.attn_dp == 1
++            and self.mlp_dp == 1
++            and "mixed_num_chunk_tokens" not in attn_metadata[layer_name]
++        ):
++            return self._forward_decode_fused_norms(
++                hidden_states,
++                positions,
++                position_embeddings,
++                attn_metadata,
++                adapter_ids,
++            )
++
+         # ── Decode: batch state transitions between modules ──
+         # Input arrives at mlp_dp (from previous layer's MLP or embedding transition).
+ 
+@@ -1554,6 +1578,43 @@ class LlamaDecoderLayer(nn.Module):
+ 
+         return hidden_states
+ 
++    def _forward_decode_fused_norms(
++        self,
++        hidden_states: torch.Tensor,
++        positions: torch.Tensor,
++        position_embeddings: tuple[torch.Tensor, torch.Tensor],
++        attn_metadata: object,
++        adapter_ids: torch.Tensor | None,
++    ) -> torch.Tensor:
++        """bf16 decode layer with both RMSNorms inside the kernels.
++
++        The attention kernel applies the pre-attention norm to the residual
++        stream it is given (``rmsnorm_X``). The MLP kernel adds the attention
++        output to the residual, applies the post-attention norm, and returns
++        both the MLP output and the sum. Only the last residual add runs as a
++        separate op. No attention or MLP data parallelism (identity DP
++        transitions).
++        """
++        residual = hidden_states
++        attn_out = self.self_attn(
++            hidden_states=hidden_states,
++            positions=positions,
++            position_embeddings=position_embeddings,
++            attn_metadata=attn_metadata,
++            ln_w=self.input_layernorm.weight,
++            eps=self.rms_norm_eps,
++            **_lora_kwargs(adapter_ids),
++        )
++        mlp_out, residual = self.mlp(
++            attn_out,
++            is_prefill=False,
++            ln_w=self.post_attention_layernorm.weight,
++            eps=self.rms_norm_eps,
++            fused_add_tensor=residual,
++            **_lora_kwargs(adapter_ids),
++        )
++        return residual + mlp_out
++
+     def _forward_prefill(
+         self,
+         hidden_states: torch.Tensor,

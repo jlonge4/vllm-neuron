@@ -15,7 +15,9 @@ From that cache state the reference arm runs the chunk as a stock prefill
 step, then A's next token as a stock decode step. The mixed arm runs both in
 one mixed step: rows [chunk 128 | decode 2], one decode row padded. The
 logits of the chunk's last token and of A's decode row, and every written
-KV row, must match.
+KV row, must match. Each case runs with the split mixed path and with
+mixed_shared_projections (one qkv_proj, one K/V write and one o_proj for all
+rows).
 
 Run with (Linux x86_64, Neuron packages installed, no device needed):
     VLLM_NEURON_CPU_MODE=1 pytest \
@@ -92,7 +94,7 @@ def tiny_checkpoint(tmp_path_factory):
 class _Harness(torch.nn.Module):
     """One rank's Llama with its own KV caches and a cache snapshot."""
 
-    def __init__(self, checkpoint_path: str):
+    def __init__(self, checkpoint_path: str, shared: bool = False):
         super().__init__()
         from transformers import AutoConfig
 
@@ -101,7 +103,11 @@ class _Harness(torch.nn.Module):
 
         hf_config = AutoConfig.from_pretrained(checkpoint_path)
         hf_config.torch_dtype = torch.bfloat16
-        neuron_config = NeuronConfig(on_device_sampling_config=None)
+        neuron_config = NeuronConfig(
+            on_device_sampling_config=None,
+            mixed_batching=shared,
+            mixed_shared_projections=shared,
+        )
         self.model = LlamaForCausalLM.from_configs(hf_config, neuron_config)
         self.model.load_weights(checkpoint_path, torch.device("cpu"), None)
         self.model = self.model.to(torch.bfloat16).eval()
@@ -259,6 +265,7 @@ def _run(executor, *args):
 
 
 @pytest.mark.timeout(1800)
+@pytest.mark.parametrize("shared", [False, True], ids=["split", "shared"])
 @pytest.mark.parametrize(
     "case",
     [
@@ -269,7 +276,7 @@ def _run(executor, *args):
         "first_segment",
     ],
 )
-def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case):
+def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, shared):
     from vllm_neuron import envs
     from vllm_neuron.utils.executor import MPExecutor
 
@@ -287,7 +294,7 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case):
 
     executor = MPExecutor(
         world_size=WORLD_SIZE,
-        model_load=partial(_Harness, tiny_checkpoint),
+        model_load=partial(_Harness, tiny_checkpoint, shared),
         device="cpu",
     )
     try:

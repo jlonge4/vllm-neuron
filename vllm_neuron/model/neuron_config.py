@@ -227,6 +227,11 @@ class NeuronConfig:
     # first-segment graphs; a chunk after a cached prefix then runs as a stock
     # chunked-prefill step with the decodes held back for that step.
     mixed_segmented_variants: bool = True
+    # Mixed steps share the attention projections across all C + B rows: one
+    # qkv_proj, one paged K/V write, then the chunk attention and the decode
+    # attention core, then one o_proj. Off keeps the split path (each part runs
+    # its own projections).
+    mixed_shared_projections: bool = False
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -317,6 +322,7 @@ class NeuronConfig:
             mixed_batching=config_dict.get("mixed_batching", False),
             mixed_chunk_buckets=config_dict.get("mixed_chunk_buckets"),
             mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
+            mixed_shared_projections=config_dict.get("mixed_shared_projections", False),
         )
 
     def __post_init__(self):
@@ -376,6 +382,16 @@ class NeuronConfig:
             raise TypeError(
                 "mixed_segmented_variants must be a boolean, got "
                 f"{self.mixed_segmented_variants!r}"
+            )
+        if not isinstance(self.mixed_shared_projections, bool):
+            raise TypeError(
+                "mixed_shared_projections must be a boolean, got "
+                f"{self.mixed_shared_projections!r}"
+            )
+        if self.mixed_shared_projections and not self.mixed_batching:
+            raise ValueError(
+                "mixed_shared_projections is set but mixed_batching is off. Set "
+                "mixed_batching to true, or remove mixed_shared_projections."
             )
         if self.mixed_chunk_buckets is not None:
             if not self.mixed_batching:

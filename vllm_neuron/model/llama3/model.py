@@ -427,6 +427,10 @@ class LlamaAttention(nn.Module):
         self.attention_dp_size = (
             config.neuron_config.attention_dp_size if config.neuron_config else 1
         )
+        # Mixed steps: share qkv_proj / K/V write / o_proj over all C + B rows.
+        self.mixed_shared_projections = bool(
+            config.neuron_config and config.neuron_config.mixed_shared_projections
+        )
         from vllm_neuron.parallel.neuron_parallel_state import (
             get_neuron_attention_dp_group,
             get_neuron_attention_dp_rank,
@@ -601,6 +605,10 @@ class LlamaAttention(nn.Module):
         layer_name = f"layers.{self.layer_idx}.self_attn"
         if "mixed_num_chunk_tokens" in attn_metadata[layer_name]:
             # Mixed step: one prefill chunk and decode rows, all on every rank.
+            if self.mixed_shared_projections:
+                return self.forward_mixed_shared(
+                    hidden_states, positions, position_embeddings, attn_metadata
+                )
             return self.forward_mixed(
                 hidden_states,
                 positions,
@@ -707,6 +715,173 @@ class LlamaAttention(nn.Module):
         output = torch.cat(
             [chunk_out, decode_out.reshape(-1, chunk_out.shape[-1])], dim=0
         )
+        # >>> PARALLELISM: one all-reduce for both parts <<<
+        self.attn_tp_group.all_reduce(output)
+        return output
+
+    def forward_mixed_shared(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.LongTensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: object,
+    ) -> torch.Tensor:
+        """Mixed step with the attention projections shared by all C + B rows.
+
+        >>> PARALLELISM: every rank holds all C + B rows. One all-reduce sums
+        the O-proj partials of this rank's heads. <<<
+
+        Rows are ``[chunk (C) | decode (B)]``. The step runs:
+
+        1. one ``qkv_proj`` with fused RoPE over the C + B rows, so the QKV
+           weights are read once;
+        2. one paged K/V write over the joined slot mapping (chunk slots, then
+           decode slots);
+        3. the chunk attention: flash attention on the chunk's own Q/K/V for a
+           first segment, or ``attention_segmented_cte`` over the cache after a
+           cached prefix;
+        4. the decode attention core of ``attention_block_tkg`` on the decode
+           rows, with their precomputed Q/K/V (no projections, no cache write);
+        5. one ``o_proj`` over the C + B attention outputs.
+
+        The K/V write is the only writer of the cache in the layer, and both
+        attentions read after it. So no cache version has a reader and a later
+        in-place writer, and the compiler makes no cache copies.
+
+        Args:
+            hidden_states: ``[C + B, H]`` normalized hidden states.
+            positions: ``[C + B]`` positions.
+            position_embeddings: ``(cos, sin)``, each ``[C + B, Dh]``.
+            attn_metadata: Mixed metadata (``build_mixed_attention_metadata``).
+
+        Returns:
+            ``[C + B, H]`` attention output, all-reduced over the TP group.
+        """
+        if self.dcp_size > 1 or self.attention_dp_size > 1:
+            raise NotImplementedError(
+                "A mixed step supports tensor parallelism only (no DCP, no "
+                "attention DP)."
+            )
+        if self.k_cache.dtype in [torch.float8_e4m3fn, torch.float8_e5m2]:
+            raise NotImplementedError("mixed_shared_projections supports a bf16 cache")
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        meta = attn_metadata[layer_name]
+        C = meta["mixed_num_chunk_tokens"]
+        chunk_meta = meta["mixed_chunk"][layer_name]
+        decode_all = meta["mixed_decode"]
+        decode_meta = decode_all[layer_name]
+
+        hidden_states = hidden_states.to(self.dtype)
+        T, hidden = hidden_states.shape
+        B = T - C
+        nh, nkh, dh = (
+            self.num_attention_heads_per_rank,
+            self.num_key_value_heads_per_rank,
+            self.head_dim,
+        )
+        cos, sin = position_embeddings
+
+        # 1. One QKV projection with fused RoPE for all rows.
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+            bias=None,
+            d_head=dh,
+            cos_cache=cos.unsqueeze(0),
+            sin_cache=sin.unsqueeze(0),
+            num_q_heads=nh,
+            num_kv_heads=self.num_kv_heads_for_weight,
+        ).squeeze(0)  # [T, I]
+        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        k = k.reshape(T, nkh, dh).transpose(0, 1)  # [Nkh, T, Dh]
+        v = v.reshape(T, nkh, dh).transpose(0, 1)
+
+        # 2. One paged K/V write for the chunk and decode rows. A padded row
+        # (slot outside the cache) writes the reserved null slot 0.
+        block_size = chunk_meta["block_size"]
+        slots = torch.cat([chunk_meta["slot_mapping"], decode_meta["slot_mapping"]])
+        max_slot = self.k_cache.shape[0] * block_size
+        slots = torch.where(
+            (slots < 0) | (slots >= max_slot), torch.zeros_like(slots), slots
+        )
+        self._write_paged_kv_cache(k, v, slots, block_size)
+
+        # 3. Chunk attention.
+        q_chunk = q[:C].reshape(C, nh, dh).transpose(0, 1)  # [Nh, C, Dh]
+        kv_segment_size = chunk_meta.get("kv_segment_size")
+        if kv_segment_size:
+            chunk_attn = NF.segmented_attention(
+                q_chunk,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_tables=chunk_meta["block_table_tensor"],
+                prior_tokens=chunk_meta.get("cached_seq_len"),
+                block_size=block_size,
+                kv_segment_size=kv_segment_size,
+                scale=self.scaling,
+                tp_q=True,
+                tp_out=True,
+                fp8_packed=self.fp8_packed,
+                allow_vector_exp=False,
+            )  # [Nh, Dh, C]
+        else:
+            k_chunk = k[:, :C].repeat_interleave(self.num_key_value_groups, dim=0)
+            v_chunk = v[:, :C].repeat_interleave(self.num_key_value_groups, dim=0)
+            chunk_attn = NF.flash_attention(
+                q_chunk.transpose(1, 2),
+                k_chunk.transpose(1, 2),
+                v_chunk,
+                scale=self.scaling,
+                tp_q=False,
+                tp_out=True,
+                allow_vector_exp=False,
+            )  # [Nh, Dh, C]
+
+        # 4. Decode attention core on the decode rows.
+        block_table = decode_meta["block_table_tensor"]
+        S_ctx = decode_meta["max_blocks_per_seq"] * block_size
+        attention_mask = decode_all.get(_DECODE_MASK_CACHE_KEY)
+        if attention_mask is None:
+            attention_mask = NF.gen_attention_decode_mask(
+                pos_ids=positions[C:].view(1, B).to(torch.float32),
+                bs=B,
+                q_head=self.num_q_heads_after_a2a,
+                s_active=1,
+                s_prior=S_ctx,
+                start_pos=None,
+                block_len=block_size,
+                kv_heads=NF.cache_kv_heads(self.v_cache),
+                local_filled_slots=None,
+                dcp_active_mask=None,
+            )
+            decode_all[_DECODE_MASK_CACHE_KEY] = attention_mask
+        decode_attn = NF.attention_decode(
+            X=hidden_states[C:].view(B, 1, hidden),
+            X_hidden_dim_actual=self.hidden_size,
+            rmsnorm_X_enabled=False,
+            W_qkv=self.qkv_proj_weight,
+            bias_qkv=None,
+            cos=None,
+            sin=None,
+            K_cache_transposed=False,
+            active_blocks_table=block_table,
+            K_cache=self.k_cache,
+            V_cache=self.v_cache,
+            attention_mask=attention_mask,
+            softmax_scale=self.scaling,
+            sink=None,
+            update_cache=False,
+            fp8_packed=self.fp8_packed,
+            W_out=None,
+            out_in_sb=False,
+            transposed_out=False,
+            qkv_in=qkv[C:],
+        )[0]  # [B, Nh, Dh, 1]
+        decode_attn = decode_attn.reshape(B, nh, dh).permute(1, 2, 0)  # [Nh, Dh, B]
+
+        # 5. One output projection for all rows, then one all-reduce.
+        attn = torch.cat([chunk_attn, decode_attn.to(chunk_attn.dtype)], dim=2)
+        output = NF.o_proj(attn.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
         # >>> PARALLELISM: one all-reduce for both parts <<<
         self.attn_tp_group.all_reduce(output)
         return output

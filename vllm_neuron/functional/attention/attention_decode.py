@@ -5,6 +5,9 @@ from nkilib.experimental.transformer.attention_block_tkg import (
 from nkilib.experimental.transformer.attention_block_tkg_sharding import (
     CPCollectiveMode,
 )
+from vllm_neuron.functional.vendored_kernels.attention_block_tkg.attention_block_tkg import (
+    attention_block_tkg as _nki_attention_block_tkg_qkv_in,
+)
 
 # GQA (kv_heads > 1): the kernel infers kv_heads from the K/V-cache shape (no
 # kv_heads argument). See _infer_kv_heads for the cache layout. The caller gives a
@@ -250,11 +253,14 @@ def _torch_compatible_attention_block_tkg_kernel(
     lora_o_A: Tensor = None,
     lora_o_B: Tensor = None,
     adapter_ids: Tensor = None,
+    # -- precomputed post-RoPE QKV rows (vendored kernel copy)
+    QKV_in: Tensor = None,
 ):
     """
     Torch-friendly @nki.jit wrapper that reconstructs NKI-specific objects
     (SbufManager, QuantizationType) from plain scalar / tensor args and
-    delegates to the library attention_block_tkg kernel.
+    delegates to the library attention_block_tkg kernel. With ``QKV_in`` it
+    delegates to the vendored copy, which skips the QKV projection.
     """
 
     sbm = _maybe_build_sbm(
@@ -281,7 +287,12 @@ def _torch_compatible_attention_block_tkg_kernel(
         else {}
     )
     # Forward to the library kernel (no kv_heads argument — see the module header).
-    return _nki_attention_block_tkg(
+    _kernel = _nki_attention_block_tkg
+    _qkv_in_kwargs = {}
+    if QKV_in is not None:
+        _kernel = _nki_attention_block_tkg_qkv_in
+        _qkv_in_kwargs = dict(QKV_in=QKV_in)
+    return _kernel(
         X=X,
         X_hidden_dim_actual=X_hidden_dim_actual,
         rmsnorm_X_enabled=rmsnorm_X_enabled,
@@ -331,6 +342,7 @@ def _torch_compatible_attention_block_tkg_kernel(
         swa_start_pos_ids=swa_start_pos_ids,
         S_ctx=None,
         **_lora_kwargs,
+        **_qkv_in_kwargs,
     )
 
 
@@ -832,6 +844,8 @@ def _torch_attention_decode_impl(
     # -- DCP Decode (Gather Q + LSE correction)
     dcp_size: int = 1,
     dcp_group=None,
+    # -- precomputed post-RoPE QKV rows (skips the projection and RoPE)
+    qkv_in: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """
     PyTorch fallback implementation of the fused attention block for TKG.
@@ -937,7 +951,11 @@ def _torch_attention_decode_impl(
     # ================================================================
     # Stage 2: QKV projection
     # ================================================================
-    qkv = hidden @ W_qkv  # [B, S_tkg, I]
+    if qkv_in is not None:
+        # Rows were projected (with RoPE) by the caller; see attention_decode.
+        qkv = qkv_in.reshape(B, S_tkg, I).to(hidden.dtype)
+    else:
+        qkv = hidden @ W_qkv  # [B, S_tkg, I]
     if bias_qkv is not None:
         qkv = qkv + bias_qkv
 
@@ -1586,6 +1604,8 @@ def attention_decode(
     lora_o_A: Optional[Tensor] = None,
     lora_o_B: Optional[Tensor] = None,
     adapter_ids: Optional[Tensor] = None,
+    # -- precomputed post-RoPE QKV rows
+    qkv_in: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """
     Fused Attention Block for Token Generation (TKG).
@@ -1729,6 +1749,12 @@ def attention_decode(
         adapter_ids:        Slot index of each token, int32 [B * S_tkg, 1].
                             Required when a LoRA weight is given. LoRA needs the
                             NKI kernel; the torch fallback raises.
+        qkv_in:             Optional precomputed post-RoPE Q/K/V rows,
+                            [B * S_tkg, d_head * (q_heads + 2 * kv_heads)]. The
+                            kernel then skips its QKV projection (W_qkv gives
+                            only the shapes) and the vendored kernel copy runs.
+                            Requires cos=None, sin=None, rmsnorm_X_enabled=False,
+                            no LoRA, no DCP and no attention DP.
 
     Returns:
         - update_cache=True: ``output`` only — the K/V caches are written in
@@ -1751,6 +1777,19 @@ def attention_decode(
 
     if dcp_size > 1 and dcp_group is None:
         raise ValueError("dcp_group is required when dcp_size > 1")
+    if qkv_in is not None:
+        if cos is not None or sin is not None or rmsnorm_X_enabled:
+            raise ValueError(
+                "qkv_in rows are post-RoPE and post-norm: pass cos=None, sin=None "
+                "and rmsnorm_X_enabled=False"
+            )
+        if dcp_size > 1 or attention_dp > 1 or kv_needs_a2a:
+            raise NotImplementedError("qkv_in supports tensor parallelism only")
+        if any(
+            w is not None
+            for w in (lora_qkv_A, lora_k_A, lora_v_A, lora_qkv_B, lora_o_A, lora_o_B)
+        ):
+            raise NotImplementedError("qkv_in does not support LoRA")
 
     # The NKI kernel relies on int32 with -1 sentinels for inactive blocks
     if active_blocks_table is not None:
@@ -1998,6 +2037,11 @@ def attention_decode(
                 lora_o_A=lora_o_A,
                 lora_o_B=lora_o_B,
                 adapter_ids=adapter_ids,
+                **(
+                    dict(QKV_in=qkv_in.reshape(-1, qkv_in.shape[-1]))
+                    if qkv_in is not None
+                    else {}
+                ),
             )
         # The NKI kernel always returns (output, K, V). When update_cache=True
         # the K/V outputs are the in-place-written caches (kept live so the FX
@@ -2097,6 +2141,7 @@ def attention_decode(
             kv_needs_a2a=kv_needs_a2a,
             dcp_size=dcp_size,
             dcp_group=dcp_group,
+            qkv_in=qkv_in,
         )
         if update_cache and return_updated_kv:
             # Mirror the NKI contract. The torch path mutates K_cache/V_cache with
