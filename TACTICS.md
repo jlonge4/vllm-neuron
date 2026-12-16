@@ -14,7 +14,7 @@ Setup for all rows unless noted:
 Roofs per LNC2 rank:
 - P = 158 TFLOP/s bf16 (spec).
 - BW = 622 GB/s. This is 2 physical cores at the measured all-core copy roof of 311 GB/s.
-- Link = 85 GB/s. This is the measured ring fit at MB sizes, LNC1 TP8.
+- Link = 200 GB/s. This is the ring-model fit of nccom-test at 8 MB, TP4 LNC2 (T6). It was 85 GB/s, the LNC1 TP8 fit, before T6.
 - All-reduce latency = 8 us.
 
 Decode KV length is 1536 tokens. The mixed program is the prefill program plus the decode program,
@@ -22,12 +22,11 @@ with the weights read once.
 
 | program | 32 layers | 2 layers | 4 layers |
 |---|---|---|---|
-| prefill_s1024 | 33.0 ms | 2.07 ms | 4.14 ms |
-| decode_b4 | 6.9 ms | 0.84 ms | 1.25 ms |
-| mixed_c1024_b4 | 33.2 ms | 2.09 ms | 4.16 ms |
+| prefill_s1024 | 27.6 ms | 1.73 ms | 3.45 ms |
+| decode_b4 | 6.89 ms | 0.83 ms | 1.24 ms |
+| mixed_c1024_b4 | 27.7 ms | 1.74 ms | 3.48 ms |
 
-The collective term depends on the link roof. At the 1.28 TB/s spec link the 32-layer floors are
-24.2, 6.9 and 24.3 ms.
+These floors use the 200 GB/s link from T6. With the earlier 85 GB/s link they were 33.0, 6.9 and 33.2 ms at 32 layers. Rows below that were logged before T6 keep the floors of that time.
 
 ## Baseline (1c0f41f), 2-layer and 4-layer isolation
 
@@ -60,7 +59,7 @@ What the profile shows for the mixed step:
 | D5f | Decode weight DMA in vendored nkilib TKG kernels | decode | Profile (2-layer decode_b4, one layer): each 3.67 MB gate/up DMA runs at 255 to 335 GB/s on 16 engines, and the 512 KB down DMAs reach 235 GB/s overall. The loss is idle queue time: gate tiles 1 to 3 wait for attention and the o_proj all-reduce (about 85 us per layer with no weight DMA in flight) | -1.5 to -2.1 ms over 32 layers | 175 us per layer | Analysis only | Deferred until after T9 (review order) |
 | T4 | Parity on natural-language prompts: 100 staggered requests at c=4 and c=8, stock A vs mixed Fix 1 + T2, token IDs kept. Control: stock A run twice | correctness | Batch shapes differ between arms, so bf16 rounding can flip a near-tie token late in a sequence | At least 90 of 100 identical per cell, and any divergence after token 20. The stock A control shows the run-to-run noise floor | | | Pending |
 | T5 | Bench method: p50/p90/p99, max ITL and mean ITL, at least 32 requests per cell, mixed at c=1 | method | At c=1 nothing mixes, so the mixed flag must cost nothing | Mixed at c=1 within 2% of stock A on TTFT and TPOT | | | Pending |
-| T6 | Link roof at TP4 LNC2 (nccom-test all_reduce and all_gather, 1 to 16 MB) | roof | Replaces the TP8 LNC1 ring fit of 85 GB/s | 70 to 100 GB/s per rank; the floors move by less than 1 ms at 32 layers if it lands in that range | | | Pending |
+| T6 | Link roof at TP4 LNC2 (nccom-test all_reduce, all_gather and reduce_scatter, bf16, 8 KB to 32 MB) | roof | Replaces the TP8 LNC1 ring fit of 85 GB/s | 70 to 100 GB/s per rank; the floors move by less than 1 ms at 32 layers if it lands in that range | | all_reduce 8 MB 70.5 us, all_gather 8 MB 35.7 us, reduce_scatter 8 MB 45.0 us: a ring-model link of about 200 GB/s per rank (alpha 8 us). New 32-layer floors: prefill_s1024 27.6 ms, decode_b4 6.89 ms, mixed_c1024_b4 27.7 ms; mixed per layer 0.87 ms | Prediction missed: the link is 2.4x the TP8 LNC1 value. Entitlement now uses 200 GB/s |
 | T7 | 4-layer mixed_c1024_b4 after Fix 1 (7d9c16a), same session as 2 layers | measure | Per-layer slope of the mixed step | 1.744 ms per layer (prefill 1.446 plus decode 0.298, since projections are not shared), 4-layer about 8.6 ms | 1.04 ms per layer (4-layer floor minus 2-layer floor) | | Pending |
 | T2v | Device check of T2 (c7245e2): mixed steps whose chunk has a cached prefix | between | One writer per cache version | 2-layer segmented-prefix mixed step near the first-segment step (about 5.3 ms), not 48 ms | 2.09 ms (2 layers) | | Pending |
 | T8 | Small chunks, no new code: C=512 and C=256 with Fix 1 + T2 | serving | A smaller chunk shortens the longest mixed step, so tail ITL drops | p99 and max ITL fall to about the C-sized mixed step (about 35 ms at C=512, 25 ms at C=256, 32 layers). 3500-token TTFT rises by about (steps - 1) times the per-step fixed cost | | | Pending. Stop if tail ITL does not drop |
