@@ -18,7 +18,6 @@ segments, a count held in a device register, so the prior bucket only sizes
 the block table and a short prior costs only its own length.
 """
 
-import logging
 from typing import Optional
 
 import torch
@@ -30,20 +29,6 @@ from vllm_neuron.functional.attention.runtime_prior import (
     runtime_prior_attention,
     runtime_prior_kernel_usable,
 )
-
-logger = logging.getLogger(__name__)
-_LOGGED_PATHS: set = set()
-
-
-def _log_path_once(path: str, q: Tensor, runtime_segment: int, prior_len: int) -> None:
-    key = (path, tuple(q.shape), runtime_segment, prior_len)
-    if key not in _LOGGED_PATHS:
-        _LOGGED_PATHS.add(key)
-        log = logger.warning if path == "static-fallback" else logger.info
-        log(
-            "prefix_flash_attention: %s path, q %s, runtime_segment %d, prior bucket %d",
-            path, tuple(q.shape), runtime_segment, prior_len,
-        )
 
 
 def gather_paged_prior(
@@ -191,7 +176,6 @@ def prefix_flash_attention(
         or runtime_prior_kernel_usable(q, runtime_segment, k_cache.shape[2])
     ):
         # On CPU this is the torch reference of the kernel's segment loop.
-        _log_path_once("runtime-prior", q, runtime_segment, prior_len)
         return runtime_prior_attention(
             q,
             k_cache,
@@ -202,10 +186,6 @@ def prefix_flash_attention(
             scale=scale,
             tp_out=tp_out,
         )
-    if runtime_segment:
-        # The runtime-prior kernel refuses this shape: the masked static
-        # kernel over the whole prior bucket gives the same result, slower.
-        _log_path_once("static-fallback", q, runtime_segment, prior_len)
     T = q.shape[1]
     if k is None:
         k = (gather_paged_chunk(k_cache, block_table, cached_seq_len, T, chunk_valid)
