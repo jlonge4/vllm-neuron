@@ -1815,19 +1815,21 @@ def _mixed_sequence_parallel_on(config) -> bool:
 
 def _reorder_decode_metadata(attn_metadata, order):
     """Per-layer decode metadata with the rows of each block table and slot
-    mapping taken in ``order``. Layers that share one metadata dict share the
-    reordered copy, so each table is gathered once."""
+    mapping taken in ``order``. Layers of one KV cache group share one
+    reordered copy (keyed by ``kv_group``, not by object identity, which
+    torch.compile would guard on), so each table is gathered once."""
     out, done = {}, {}
     for name, meta in attn_metadata.items():
         if not isinstance(meta, dict) or "block_table_tensor" not in meta:
             out[name] = meta
             continue
-        if id(meta) not in done:
+        key = meta.get("kv_group", name)
+        if key not in done:
             new = dict(meta)
             new["block_table_tensor"] = meta["block_table_tensor"].index_select(0, order)
             new["slot_mapping"] = meta["slot_mapping"].index_select(0, order)
-            done[id(meta)] = new
-        out[name] = done[id(meta)]
+            done[key] = new
+        out[name] = done[key]
     return out
 
 
