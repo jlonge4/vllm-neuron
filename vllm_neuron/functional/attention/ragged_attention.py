@@ -81,11 +81,12 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
         qp.append(pp)
         qTg.append(qt)
 
+    # KV block rows of the whole tile in one load: column g * nfolds + fo.
+    ids = nl.ndarray((NBF, G * nfolds), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=ids, src=kvblk[w * NBF : (w + 1) * NBF, 0 : G * nfolds])
+
     def blocks(g, fo):
-        bidx = nl.ndarray((NBF, 1), dtype=nl.int32, buffer=nl.sbuf)
-        base = ((w * G + g) * nfolds + fo) * NBF
-        nisa.dma_copy(dst=bidx, src=kvblk[base : base + NBF, 0:1])
-        return bidx
+        return ids[0:NBF, g * nfolds + fo : g * nfolds + fo + 1]
 
     # Pass 1: masked scores of all folds, one [128, NK] tile per sub-tile.
     s_all = [nl.ndarray((P_ROWS, NK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
@@ -207,11 +208,13 @@ def ragged_attention_kernel(
         chunk_qrows, chunk_qpos: ``[n_chunk_tiles * chunk_heads * 128, 1]`` q
             row index (int32) and position (fp32) of each chunk tile row; a
             chunk tile is 128 tokens of the ``chunk_heads`` q heads of one kv head.
-        chunk_kvrows: ``[n_chunk_tiles * chunk_folds * chunk_nbf, 1]`` int32
-            ``block * Nkv + kv_head`` of each tile's KV blocks, in position order.
+        chunk_kvrows: ``[n_chunk_tiles * chunk_nbf, chunk_folds]`` int32
+            ``block * Nkv + kv_head`` of each tile's KV blocks: row
+            ``tile * nbf + b``, column ``fold`` is block ``fold * nbf + b``.
         dec_qrows, dec_qpos: ``[n_dec_tiles * 128, 1]``; a decode tile packs
             ``dec_groups`` decode items of ``128 / dec_groups`` rows.
-        dec_kvrows: ``[n_dec_tiles * dec_groups * dec_folds * dec_nbf, 1]``.
+        dec_kvrows: ``[n_dec_tiles * dec_nbf, dec_groups * dec_folds]``, column
+            ``group * dec_folds + fold``.
 
     Returns:
         ``[R, D]`` attention output rows.
@@ -293,9 +296,15 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
             dp.append(np.full(r, big))
             dkv.append(kv_rows(dec_block_tables[0], 1, 0, dec_folds, dec_nbf))
     col = lambda xs, dt: np.concatenate(xs).astype(dt).reshape(-1, 1)
+
+    def tile_ids(xs, G, nfolds, nbf):
+        # Per tile [nbf, G * nfolds]: row b, column g * nfolds + fo.
+        a = np.stack(xs).reshape(-1, G * nfolds, nbf)
+        return np.ascontiguousarray(a.transpose(0, 2, 1).reshape(-1, G * nfolds)).astype(np.int32)
+
     return dict(
-        chunk_qrows=col(cq, np.int32), chunk_qpos=col(cp, np.float32), chunk_kvrows=col(ckv, np.int32),
-        dec_qrows=col(dq, np.int32), dec_qpos=col(dp, np.float32), dec_kvrows=col(dkv, np.int32),
+        chunk_qrows=col(cq, np.int32), chunk_qpos=col(cp, np.float32), chunk_kvrows=tile_ids(ckv, 1, chunk_folds, chunk_nbf),
+        dec_qrows=col(dq, np.int32), dec_qpos=col(dp, np.float32), dec_kvrows=tile_ids(dkv, dec_groups, dec_folds, dec_nbf),
         n_chunk_tiles=len(ckv), chunk_heads=g, chunk_folds=chunk_folds, chunk_nbf=chunk_nbf,
         n_dec_tiles=n_dec_tiles, dec_groups=dec_groups, dec_folds=dec_folds, dec_nbf=dec_nbf,
     )
