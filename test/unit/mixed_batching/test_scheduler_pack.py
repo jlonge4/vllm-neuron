@@ -179,3 +179,25 @@ def test_pack_config_validation():
     with pytest.raises(ValueError):
         NeuronConfig.from_dict({"mixed_batching": True, "mixed_pack_prompts": True})
     assert NeuronConfig.from_dict({}).mixed_pack_prompts == 1
+
+
+def test_pack_refuses_prefix_caching(model_dir, scheduler_cls):
+    """Packing needs first segments, so prefix caching on stops the server at start."""
+    with pytest.raises(ValueError, match="prefix caching off"):
+        _make_scheduler(
+            model_dir,
+            mixed=True,
+            long_prefill_token_threshold=_BUCKETS[-1],
+            scheduler_cls=scheduler_cls,
+            neuron_config={"mixed_chunk_buckets": _BUCKETS, "mixed_pack_prompts": 4},
+            enable_prefix_caching=True,
+        )
+    # Prefix caching with no packing starts as before.
+    _make_scheduler(
+        model_dir,
+        mixed=True,
+        long_prefill_token_threshold=_BUCKETS[-1],
+        scheduler_cls=scheduler_cls,
+        neuron_config={"mixed_chunk_buckets": _BUCKETS},
+        enable_prefix_caching=True,
+    )

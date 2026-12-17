@@ -57,6 +57,7 @@ def _make_scheduler(
     neuron_config: dict | None = None,
     scheduler_cls=None,
     num_blocks: int = 4096,
+    enable_prefix_caching: bool = False,
 ):
     from vllm.config import (
         CacheConfig,
@@ -105,7 +106,7 @@ def _make_scheduler(
         block_size=BLOCK_SIZE,
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
-        enable_prefix_caching=False,
+        enable_prefix_caching=enable_prefix_caching,
     )
     vllm_config = VllmConfig(
         model_config=model_config,
