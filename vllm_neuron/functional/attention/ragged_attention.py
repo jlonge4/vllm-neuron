@@ -32,7 +32,7 @@ NBF = 128  # KV blocks per fold (one block per partition)
 SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 
 
-def _process_item(w, M, nfolds, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat):
+def _process_item(w, M, nfolds, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
     """Attention of work item ``w`` (``M`` rows, ``nfolds`` folds of 128 KV blocks).
 
     A fold holds 128 cache blocks of the item's sequence, one block per
@@ -62,10 +62,6 @@ def _process_item(w, M, nfolds, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_fl
     nisa.memset(dst=l, value=0.0)
     acc = nl.ndarray((M, D), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(dst=acc, value=0.0)
-    # Key position of each fold column relative to the fold start; fold fo
-    # compares it with qp - fo * FK.
-    keypos = nl.ndarray((M, FK), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.iota(dst=keypos, pattern=[[1, BS], [BS, NBF]], offset=0, channel_multiplier=0)
 
     for fo in range(nfolds):
         bidx = nl.ndarray((NBF, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -96,7 +92,7 @@ def _process_item(w, M, nfolds, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_fl
         qrel = nl.ndarray((M, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=qrel, data=qp, op0=nl.subtract, operand0=float(fo * FK))
         bias = nl.ndarray((M, FK), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=bias, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
+        nisa.tensor_scalar(dst=bias, data=keypos[0:M, 0:FK], op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
         for c in range(FK // SC):
             s_ps = nl.ndarray((M, SC), dtype=nl.float32, buffer=nl.psum)
             nisa.nc_matmul(dst=s_ps, stationary=qT, moving=kT2[0:D, c * SC : (c + 1) * SC])
@@ -180,9 +176,13 @@ def ragged_attention_kernel(
     out_flat = nl.ndarray((R, D), dtype=q_flat.dtype, buffer=nl.shared_hbm)
     items = [(w, 128, chunk_folds, chunk_qrows, chunk_qpos, chunk_kvrows) for w in range(n_chunk_items)]
     items += [(w, dec_rows, dec_folds, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_items)]
+    # Key position of each fold column relative to the fold start, built once:
+    # fold fo of an item compares it with (row position - fo * fold keys).
+    keypos = nl.ndarray((128, bs * NBF), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=keypos, pattern=[[1, bs], [bs, NBF]], offset=0, channel_multiplier=0)
     for i, (w, M, nt, qr, qps, kvr) in enumerate(items):
         if i % num_shard == shard_id:
-            _process_item(w, M, nt, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat)
+            _process_item(w, M, nt, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos)
     return out_flat
 
 
