@@ -232,9 +232,8 @@ def ragged_attention_kernel(
     k_blk = k_cache.reshape((k_cache.shape[0] * k_cache.shape[1], k_cache.shape[2] * D))
     v_blk = v_cache.reshape((v_cache.shape[0] * v_cache.shape[1], v_cache.shape[2] * D))
     out_flat = nl.ndarray((R, D), dtype=q_flat.dtype, buffer=nl.shared_hbm)
-    # Decode tiles first: their KV DMA overlaps the compute of the chunk tiles after them.
-    tiles = [(w, 1, dec_groups, dec_folds, dec_nbf, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_tiles)]
-    tiles += [(w, chunk_heads, 1, chunk_folds, chunk_nbf, chunk_qrows, chunk_qpos, chunk_kvrows) for w in range(n_chunk_tiles)]
+    tiles = [(w, chunk_heads, 1, chunk_folds, chunk_nbf, chunk_qrows, chunk_qpos, chunk_kvrows) for w in range(n_chunk_tiles)]
+    tiles += [(w, 1, dec_groups, dec_folds, dec_nbf, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_tiles)]
     # Key position of each fold column relative to the fold start, built once
     # per fold size: fold fo compares it with (row position - fo * fold keys).
     bs = k_cache.shape[2]
