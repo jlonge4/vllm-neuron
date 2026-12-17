@@ -158,6 +158,8 @@ def attention_block_tkg(
     swa_start_pos_ids: Optional[nl.NkiTensor] = None,
     S_ctx: Optional[int] = None,
     max_context_len: Optional[nl.NkiTensor] = None,
+    row_context_lens: Optional[nl.NkiTensor] = None,
+    live_seqs_per_tile: int = 1,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     # -- Context parallelism (KV cache sharded on sequence dimension)
     CP: int = 1,
@@ -381,6 +383,14 @@ def attention_block_tkg(
         max_context_len (Optional[nl.NkiTensor]): [1] @ HBM, int32 scalar for dynamic FA early exit.
             When provided, the FA loop exits early after processing ceil(max_context_len / tile_size)
             tiles. Requires block KV cache and pos_ids.
+
+        row_context_lens (Optional[nl.NkiTensor]): [B, 1] @ HBM, int32 live context length of each
+            batch row (vLLM-Neuron). The attention core then runs one batch tile per
+            ``live_seqs_per_tile`` rows, each with its own FA trip count, so each row reads and
+            computes only about its own live KV. Replaces max_context_len. Requires block KV cache
+            and pos_ids.
+
+        live_seqs_per_tile (int): Batch rows per attention batch tile with row_context_lens.
 
         dtype_mode (DtypeMode): Quantization dtype policy forwarded to all
             FP8-aware subkernels and to the FP8 KV cache when ``K_cache`` /
@@ -937,6 +947,26 @@ def attention_block_tkg(
         else:
             pos_ids_folded = pos_ids
             swa_start_pos_ids_folded = swa_start_pos_ids
+        # Per-row live lengths are head-independent too: broadcast across kv_heads like pos_ids.
+        row_context_lens_folded = row_context_lens
+        if row_context_lens is not None:
+            kernel_assert(
+                tuple(row_context_lens.shape) == (B_attn, 1),
+                f"row_context_lens must be [B, 1] = {(B_attn, 1)}, got {tuple(row_context_lens.shape)}",
+            )
+            kernel_assert(max_context_len is None, "Pass max_context_len or row_context_lens, not both.")
+            kernel_assert(use_pos_id, "row_context_lens needs pos_ids (in-kernel mask)")
+            if kv_heads > 1:
+                row_context_lens_folded = nl.ndarray(
+                    (B_folded, 1),
+                    dtype=row_context_lens.dtype,
+                    buffer=nl.shared_hbm,
+                    name=f"{sbm.get_name_prefix()}row_context_lens_folded",
+                )
+                nisa.dma_copy(
+                    row_context_lens_folded.reshape((B_attn, kv_heads, 1)),
+                    row_context_lens.reshape((B_attn, 1, 1)).broadcast(1, size=kv_heads),
+                )
 
         attn_cfg = AttnTKGConfig(
             bs=B_folded,
@@ -1000,9 +1030,10 @@ def attention_block_tkg(
                 accumulator_group_state_route_table=seq_packed_accumulator_group_state_route_table,
                 dtype_mode=dtype_mode,
             )
-        elif max_context_len is not None:
+        elif max_context_len is not None or row_context_lens is not None:
             # Live KV: small flash-attention tiles so the dynamic early exit
             # stops near the longest live context (see attention_tkg_live).
+            # With row_context_lens each batch tile stops at its own rows' longest context.
             attention_tkg_live(
                 q=Q_folded,
                 k_active=K_folded,
@@ -1021,6 +1052,8 @@ def attention_block_tkg(
                 dtype_mode=dtype_mode,
                 cp_softmax_stats_out=cp_softmax_stats_out,
                 active_mask=active_mask_folded,
+                row_context_lens=row_context_lens_folded,
+                live_rows_per_tile=live_seqs_per_tile * kv_heads,
             )
         else:
             attention_tkg(

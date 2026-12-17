@@ -251,6 +251,12 @@ class NeuronConfig:
     # decode kernel would otherwise shrink KV blocks below 8 tokens and
     # transpose K on the tensor engine (few decode rows at a long context).
     decode_pad_block_table: bool = False
+    # Decode rows (plain decode and the decode rows of a mixed step) read and
+    # compute only their own live KV: the decode kernel masks from the
+    # positions and gives each row (one attention batch tile per row) its own
+    # flash-attention trip count, ceil(row context / tile), instead of the
+    # longest context of the batch or the whole bucket. TP only.
+    decode_live_kv_rows: bool = False
     prefill_first_segment_flash: bool = False
     # With segmented prefill on, run a prefill chunk after a cached prefix as
     # one attention_cte pass over the prefix (gathered from the paged cache)
@@ -364,6 +370,7 @@ class NeuronConfig:
             mixed_shared_projections=config_dict.get("mixed_shared_projections", False),
             mixed_decode_live_kv=config_dict.get("mixed_decode_live_kv", False),
             decode_pad_block_table=config_dict.get("decode_pad_block_table", False),
+            decode_live_kv_rows=config_dict.get("decode_live_kv_rows", False),
             mixed_sequence_parallel=config_dict.get("mixed_sequence_parallel", False),
             prefill_first_segment_flash=config_dict.get(
                 "prefill_first_segment_flash", False
@@ -450,6 +457,11 @@ class NeuronConfig:
             raise TypeError(
                 "decode_pad_block_table must be a boolean, got "
                 f"{self.decode_pad_block_table!r}"
+            )
+        if not isinstance(self.decode_live_kv_rows, bool):
+            raise TypeError(
+                "decode_live_kv_rows must be a boolean, got "
+                f"{self.decode_live_kv_rows!r}"
             )
         if not isinstance(self.mixed_decode_live_kv, bool):
             raise TypeError(

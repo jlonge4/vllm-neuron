@@ -80,6 +80,7 @@ _logger = get_logger("attention_tkg")
 
 _LIVE_FA_TILES = (2048, 1024, 512)
 _NKILIB_FA_TILE = 8 * 1024
+_ROW_LENS_MAX_BATCH_TILES = 4
 
 
 def _live_uses_flash_attention(cfg_flag: bool, s_prior: int) -> tuple[bool, int]:
@@ -123,6 +124,8 @@ def attention_tkg(
     max_context_len: nl.NkiTensor | None = None,
     dtype_mode: DtypeMode = DtypeMode.NON_OCP,
     active_mask: nl.NkiTensor | None = None,
+    row_context_lens: nl.NkiTensor | None = None,
+    live_rows_per_tile: int = 0,
 ) -> tuple[nl.NkiTensor, nl.NkiTensor | None]:
     """Attention specifically optimized for token-gen, where s_active is small (d_head <= 512, and d_head > 128 must be a multiple of 128). s_active <= 7 is the intended range and is not enforced. Can optionally fuse RoPE at the start.
     Please refer to attention_tkg_torch.attention_tkg_torch for an equivalent torch implementation.
@@ -211,6 +214,14 @@ def attention_tkg(
       max_context_len: Optional scalar tensor for dynamic FA early exit. Shape [1], dtype int32.
                       When provided, the FA loop exits early after processing ceil(max_context_len / tile_size)
                       tiles instead of all tiles. Requires block KV cache and use_pos_id=True.
+      row_context_lens: Optional per-row live context lengths (vLLM-Neuron addition). Shape [B, 1], dtype
+                      int32, one entry per (folded) batch row. Each batch tile then runs its FA loop for
+                      ceil(max(lens of its rows) / tile_size) tiles, so a short row stops early even when
+                      another row of the batch is long. Replaces max_context_len. Requires block KV cache
+                      and use_pos_id=True.
+      live_rows_per_tile: Rows per batch tile with row_context_lens (0 keeps the SBUF-budget tile size).
+                      Smaller tiles follow each row's length more closely; every tile adds its own
+                      softmax setup and finalize.
       active_mask (Optional[nl.NkiTensor]): Optional active mask tensor. Shape
                   [s_active (key), B, H, s_active (query)], same dtype as `mask`.
                   Supplying it (with use_pos_id False) is what lets the kernel append the active KV
@@ -449,7 +460,7 @@ def attention_tkg(
     # Appending is always correct, so it is derived here rather than requested. Must follow
     # _setup_block_kv_cache: the swapped-PV predicate reads the resized atp.block_len.
     append_unsupported_reason = _append_active_kv_unsupported_reason(
-        cfg, atp, sbm, TC, active_mask, max_context_len, DBG_TENSORS
+        cfg, atp, sbm, TC, active_mask, max_context_len, DBG_TENSORS, row_context_lens
     )
     atp.append_active_kv = append_unsupported_reason == None
     if append_unsupported_reason != None:
@@ -502,10 +513,34 @@ def attention_tkg(
         dtype_size=sizeinbytes(atp.io_type),
         qk_swapped=atp.qk_swapped,
     )
+    use_row_lens = row_context_lens is not None and atp.use_fa
+    if use_row_lens:
+        kernel_assert(max_context_len is None, "Pass max_context_len or row_context_lens, not both.")
+        kernel_assert(atp.is_block_kv, "row_context_lens (per-row FA early exit) requires block KV cache.")
+        kernel_assert(cfg.use_pos_id, "row_context_lens (per-row FA early exit) requires use_pos_id=True.")
+        kernel_assert(
+            atp.s_prior % atp.fa_tile_s_prior == 0,
+            f"row_context_lens requires s_prior ({atp.s_prior}) to be a multiple of fa_tile_size "
+            f"({atp.fa_tile_s_prior}).",
+        )
+        kernel_assert(
+            tuple(row_context_lens.shape) == (cfg.bs, 1),
+            f"row_context_lens must be [B, 1] = {(cfg.bs, 1)}, got {tuple(row_context_lens.shape)}",
+        )
+        if live_rows_per_tile > 0:
+            # At most _ROW_LENS_MAX_BATCH_TILES dynamic batch tiles per core. Each tile pays fixed work
+            # (Q load, transposes, final store) and dynamic-loop overhead; on trn2 with rows in
+            # live-length order, 4 tiles per core beat 8 at B=128 and 2 beat 4 at B=32. Also, 16 tiles
+            # with different trip counts hung the device (execution timeout; B=32, one batch per tile).
+            rows_per_tile = max(live_rows_per_tile, div_ceil(atp.bs_per_nc, _ROW_LENS_MAX_BATCH_TILES))
+            batch_tile_size = min(batch_tile_size, rows_per_tile)
     num_batch_tiles = div_ceil(atp.bs_per_nc, batch_tile_size)
 
     # Pre-compute dynamic FA trip count (outside batch loop — doesn't depend on batch tile)
     num_non_last_tiles_reg = None
+    if use_row_lens:
+        # Loaded per batch tile below.
+        num_non_last_tiles_reg = nisa.register_alloc()
     if max_context_len is not None and atp.use_fa:
         kernel_assert(
             atp.is_block_kv,
@@ -522,16 +557,8 @@ def attention_tkg(
         )
         max_ctx_sbuf = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.dma_copy(dst=max_ctx_sbuf, src=max_context_len)
-        if atp.interleaved_fa_tiles:
-            nisa.tensor_scalar(dst=max_ctx_sbuf, data=max_ctx_sbuf, op0=nl.right_shift, operand0=1)
-        fa_tile_shift = int(math.log2(atp.fa_tile_s_prior))
-        # Compute: num_non_last_tiles = max(ceil(mcl / tile_size) - 1, 0)
-        #   Step 1: mcl += tile_size - 1          (prepare for integer ceil division)
-        #   Step 2: mcl >>= log2(tile_size)       (= ceil(mcl / tile_size))
-        #   Step 3: mcl = max(mcl - 1, 0)         (subtract 1 for non-last count, clamp to 0)
-        nisa.tensor_scalar(dst=max_ctx_sbuf, data=max_ctx_sbuf, op0=nl.add, operand0=atp.fa_tile_s_prior - 1)
-        nisa.tensor_scalar(dst=max_ctx_sbuf, data=max_ctx_sbuf, op0=nl.right_shift, operand0=fa_tile_shift)
-        nisa.tensor_scalar(dst=max_ctx_sbuf, data=max_ctx_sbuf, op0=nl.add, operand0=-1, op1=nl.maximum, operand1=0)
+        # num_non_last_tiles = max(ceil(mcl / span) - 1, 0), span = one core's tile stride (see the helper).
+        _live_trip_count_inplace(max_ctx_sbuf, atp)
         num_non_last_tiles_reg = nisa.register_alloc()
         nisa.register_load(num_non_last_tiles_reg, max_ctx_sbuf)
 
@@ -550,6 +577,10 @@ def attention_tkg(
 
         # Open scope for this batch tile's buffers (FA running buffers, etc.)
         sbm.open_scope()
+
+        if use_row_lens:
+            # Per-row live KV: this tile's trip count comes from the longest row of the tile.
+            _load_row_tile_trip_count(row_context_lens, num_non_last_tiles_reg, atp, btc, cfg, sbm)
 
         if atp.use_online_softmax:
             _allocate_online_softmax_buffers(atp, cfg, sbm, bufs, is_dynamic=(num_non_last_tiles_reg is not None))
@@ -692,6 +723,60 @@ def attention_tkg(
     return out, k_out
 
 
+def _load_row_tile_trip_count(
+    row_context_lens: nl.NkiTensor,
+    reg: Any,
+    atp: "AttnTileParams",
+    btc: "BatchTileContext",
+    cfg: "AttnTKGConfig",
+    sbm: SbufManager,
+):
+    """vLLM-Neuron: load the FA trip count of one batch tile from per-row live lengths.
+
+    Sets ``reg`` to the trip count of ``_live_trip_count_inplace`` for L, the longest live context of
+    the tile's rows (over all batch shards). The FA loop then runs ``reg`` dynamic tiles plus the static
+    last tile.
+    """
+    tile_bs = btc.tile_bs
+    # With batch sharding every core runs the same loop structure (the rolled FA loop synchronizes the
+    # two cores of the LNC), so both cores must take the same trip count: use the longest row of this
+    # tile position over all batch shards.
+    n_shards = atp.bs_n_prgs
+    lens_sb = sbm.alloc_stack(
+        (1, n_shards * tile_bs), dtype=nl.int32, buffer=nl.sbuf, name=f"{sbm.get_name_prefix()}row_lens_bt{btc.batch_tile_idx}"
+    )
+    for shard in range(n_shards):
+        start = shard * atp.bs_per_nc + btc.tile_batch_offset
+        nisa.dma_copy(
+            dst=lens_sb[:, shard * tile_bs : (shard + 1) * tile_bs],
+            src=row_context_lens.reshape((1, cfg.bs)).slice(1, start=start, end=start + tile_bs),
+            name=f"{sbm.get_name_prefix()}row_lens_load_bt{btc.batch_tile_idx}_s{shard}",
+        )
+    tile_bs = n_shards * tile_bs
+    ctx_sb = sbm.alloc_stack((1, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{sbm.get_name_prefix()}row_ctx_bt{btc.batch_tile_idx}")
+    if tile_bs == 1:
+        nisa.tensor_copy(dst=ctx_sb, src=lens_sb)
+    else:
+        nisa.tensor_reduce(dst=ctx_sb, op=nl.maximum, data=lens_sb, axis=1, keepdims=True)
+    _live_trip_count_inplace(ctx_sb, atp)
+    nisa.register_load(reg, ctx_sb)
+
+
+def _live_trip_count_inplace(ctx_sb: nl.NkiTensor, atp: "AttnTileParams"):
+    """vLLM-Neuron: turn a live context length L (int32 [1, 1] SBUF) into the FA trip count, in place.
+
+    Result: max(ceil(L / span) - 1, 0) non-last tiles, where span is the context one core covers per
+    tile: fa_tile_s_prior, or 2 * fa_tile_s_prior with interleaved LNC2 tiles (NC0 and NC1 take
+    alternate tiles). The ceiling is taken over the whole span, not over L // 2: with L // 2 an odd L
+    of 2 * n * tile + 1 covers only 2 * n * tile positions, and the active K then overwrites the last
+    of them, a real prior token (the prior of a row is L - 1 tokens).
+    """
+    span = atp.fa_tile_s_prior * (2 if atp.interleaved_fa_tiles else 1)
+    nisa.tensor_scalar(dst=ctx_sb, data=ctx_sb, op0=nl.add, operand0=span - 1)
+    nisa.tensor_scalar(dst=ctx_sb, data=ctx_sb, op0=nl.right_shift, operand0=int(math.log2(span)))
+    nisa.tensor_scalar(dst=ctx_sb, data=ctx_sb, op0=nl.add, operand0=-1, op1=nl.maximum, operand1=0)
+
+
 def _append_active_kv_unsupported_reason(
     cfg: "AttnTKGConfig",
     atp: "AttnTileParams",
@@ -700,6 +785,7 @@ def _append_active_kv_unsupported_reason(
     active_mask: nl.NkiTensor | None,
     max_context_len: nl.NkiTensor | None,
     DBG_TENSORS: tuple | None,
+    row_context_lens: nl.NkiTensor | None = None,
 ) -> str | None:
     """Why the active-KV append path is unavailable for this config, or None if it is available.
 
@@ -719,6 +805,15 @@ def _append_active_kv_unsupported_reason(
     # argument builds nothing, so refusing would only cost usability. use_fa is set before this runs.
     if max_context_len != None and atp.use_fa:
         return f"the dynamic FA early exit (max_context_len={max_context_len}) does not implement it"
+    if row_context_lens != None and atp.use_fa:
+        # The tiles of a batch tile cover at least its longest row's live context L (L <= s_prior), so
+        # the overwritten slot is at or after each row's own position L - 1: masked padding or the
+        # row's own (not yet written) slot, never a live prior token. Tested in
+        # test_cpu_decode_live_rows_kernel.py with a full-window row.
+        return (
+            "the per-row dynamic FA early exit (row_context_lens) does not implement it (here the "
+            "overwritten slot is at or after each row's own position, so no live prior token is lost)"
+        )
     if DBG_TENSORS != None:
         return (
             f"DBG_TENSORS ({len(DBG_TENSORS)} tensors) are sized from the prior s_prior tile count and would "
@@ -5969,6 +6064,22 @@ def _load_and_reshape_active_blk_table(
                 .slice(0, start=batch_start + batch_offset, end=batch_start + batch_offset + cur_batch_chunk_sz)
                 .slice(1, start=orig_blk_start, end=orig_blk_end)
             )
+            if is_dynamic:
+                # vLLM-Neuron fix: fold_start is a placeholder (0) on the dynamic path, so the slice
+                # above always names the first tile's blocks. Shift it by the runtime fold start, in
+                # original blocks (fold_start * p_max / resize_factor), on the stride-1 block dim.
+                dynamic_orig_blk_start = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+                nisa.tensor_scalar(
+                    dst=dynamic_orig_blk_start,
+                    data=dynamic_fold_start_sbuf,
+                    op0=nl.multiply,
+                    operand0=TC.p_max // resize_factor,
+                )
+                active_blk_table_slice = active_blk_table_slice.ap(
+                    pattern=active_blk_table_slice.get_pattern(),
+                    scalar_offset=dynamic_orig_blk_start,
+                    indirect_dim=1,
+                )
             nisa.dma_copy(
                 dst=active_blk_pre_reshape,
                 src=active_blk_table_slice,

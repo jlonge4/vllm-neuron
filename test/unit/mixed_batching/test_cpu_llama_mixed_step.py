@@ -21,7 +21,9 @@ rows), and with mixed_sequence_parallel (norms and residual adds on the rank's
 rows, attention and MLP gather and reduce-scatter, as a stock prefill does),
 with both (shared_sp), and with both plus mixed_decode_live_kv (live: the
 decode rows mask from their positions and stop at the longest live context),
-and split_live (sp with mixed_decode_live_kv on the split path).
+and split_live (sp with mixed_decode_live_kv on the split path), and
+rows / split_rows (shared_sp / sp with decode_live_kv_rows: each decode row
+masks from its position and stops at its own live context).
 The chunk_only shape pads both decode rows (no live decode row next to the
 chunk); it checks the chunk logits and the cache only.
 
@@ -119,9 +121,11 @@ class _Harness(torch.nn.Module):
         neuron_config = NeuronConfig(
             on_device_sampling_config=None,
             mixed_batching=variant not in ("split",),
-            mixed_shared_projections=variant in ("shared", "shared_sp", "live"),
-            mixed_sequence_parallel=variant in ("sp", "shared_sp", "live", "split_live"),
+            mixed_shared_projections=variant in ("shared", "shared_sp", "live", "rows"),
+            mixed_sequence_parallel=variant
+            in ("sp", "shared_sp", "live", "split_live", "rows", "split_rows"),
             mixed_decode_live_kv=variant in ("live", "split_live"),
+            decode_live_kv_rows=variant in ("rows", "split_rows"),
         )
         self.model = LlamaForCausalLM.from_configs(hf_config, neuron_config)
         self.model.load_weights(checkpoint_path, torch.device("cpu"), None)
@@ -295,7 +299,10 @@ def _run(executor, *args):
 
 
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("variant", ["split", "shared", "sp", "shared_sp", "live", "split_live"])
+@pytest.mark.parametrize(
+    "variant",
+    ["split", "shared", "sp", "shared_sp", "live", "split_live", "rows", "split_rows"],
+)
 @pytest.mark.parametrize("shape", ["chunk_and_decode", "chunk_only"])
 @pytest.mark.parametrize(
     "case",

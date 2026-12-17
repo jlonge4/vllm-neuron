@@ -6,6 +6,7 @@ from .spec_decode_correction import (
 from .attention.attention_decode_mask import (
     cache_kv_heads,
     gen_attention_decode_mask,
+    live_rows_order,
     padded_decode_context,
 )
 from .attention.attention_decode import attention_decode
@@ -94,6 +95,7 @@ __all__ = [
     "gpt_oss_spec_mega_decode",
     "gen_attention_decode_mask",
     "padded_decode_context",
+    "live_rows_order",
     "get_group_slice_indices",
     "get_local_expert_affinities",
     "hierarchical_all2all_combine_reduce",

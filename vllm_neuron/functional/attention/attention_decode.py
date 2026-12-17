@@ -257,6 +257,9 @@ def _torch_compatible_attention_block_tkg_kernel(
     QKV_in: Tensor = None,
     # -- dynamic flash-attention early exit (vendored kernel copy)
     max_context_len: Tensor = None,
+    # -- per-row flash-attention early exit (vendored kernel copy)
+    row_context_lens: Tensor = None,
+    live_seqs_per_tile: int = 1,
 ):
     """
     Torch-friendly @nki.jit wrapper that reconstructs NKI-specific objects
@@ -298,6 +301,11 @@ def _torch_compatible_attention_block_tkg_kernel(
         # Live KV runs the vendored copy (small flash tiles, early exit).
         _kernel = _nki_attention_block_tkg_qkv_in
         _qkv_in_kwargs["max_context_len"] = max_context_len
+    if row_context_lens is not None:
+        # Per-row live KV: each batch tile stops at its own rows' live context.
+        _kernel = _nki_attention_block_tkg_qkv_in
+        _qkv_in_kwargs["row_context_lens"] = row_context_lens
+        _qkv_in_kwargs["live_seqs_per_tile"] = live_seqs_per_tile
     return _kernel(
         X=X,
         X_hidden_dim_actual=X_hidden_dim_actual,
@@ -1614,6 +1622,8 @@ def attention_decode(
     qkv_in: Optional[Tensor] = None,
     # -- dynamic flash-attention early exit (live KV)
     max_context_len: Optional[Tensor] = None,
+    row_context_lens: Optional[Tensor] = None,
+    live_seqs_per_tile: int = 1,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """
     Fused Attention Block for Token Generation (TKG).
@@ -1769,6 +1779,17 @@ def attention_decode(
                             instead of the whole bucket, so only live KV is
                             read. Requires pos_ids; runs the vendored kernel.
                             The torch fallback ignores it (same result).
+        row_context_lens:   Optional [B] int32 on device: the live context of
+                            each row (its prior plus its S_tkg new tokens). The
+                            kernel then runs one attention batch tile per
+                            ``live_seqs_per_tile`` rows, and each tile runs
+                            ceil(longest live context of its rows / tile)
+                            flash tiles, so each row reads and computes about
+                            its own live KV only (per-row live KV). Requires
+                            pos_ids; excludes max_context_len; runs the
+                            vendored kernel. The torch fallback ignores it
+                            (same result: the mask already removes the rest).
+        live_seqs_per_tile: Rows per attention batch tile with row_context_lens.
 
     Returns:
         - update_cache=True: ``output`` only — the K/V caches are written in
@@ -1898,6 +1919,13 @@ def attention_decode(
 
     if max_context_len is not None and pos_ids is None:
         raise ValueError("max_context_len (live-KV early exit) needs pos_ids (in-kernel mask)")
+    if row_context_lens is not None:
+        if pos_ids is None:
+            raise ValueError("row_context_lens (per-row live KV) needs pos_ids (in-kernel mask)")
+        if max_context_len is not None:
+            raise ValueError("pass max_context_len or row_context_lens, not both")
+        if dcp_size > 1 or attention_dp > 1 or kv_needs_a2a:
+            raise ValueError("row_context_lens supports tensor parallelism only (no DCP, no attention DP)")
 
     can_use_kernel = _can_use_attention_block_kernel(
         X=X,
@@ -2062,6 +2090,14 @@ def attention_decode(
                 **(
                     dict(max_context_len=max_context_len)
                     if max_context_len is not None
+                    else {}
+                ),
+                **(
+                    dict(
+                        row_context_lens=row_context_lens.reshape(-1, 1).to(torch.int32),
+                        live_seqs_per_tile=live_seqs_per_tile,
+                    )
+                    if row_context_lens is not None
                     else {}
                 ),
             )

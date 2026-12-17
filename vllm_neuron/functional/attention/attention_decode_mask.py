@@ -734,6 +734,7 @@ def padded_decode_context(
     bs: int,
     q_heads: int,
     kv_heads: int,
+    live_rows: bool = False,
 ) -> int:
     """Decode context to read, padded when that keeps the decode kernel on
     DMA-transposed K.
@@ -748,6 +749,14 @@ def padded_decode_context(
     blocks are -1 in the table and masked like any position past a row's
     context.
 
+    With per-row live KV (``live_rows``, ``row_context_lens``) the context is
+    padded to the next multiple of 2048 tokens (then 1024) that gives blocks
+    of at least 8 tokens, even when ``s_ctx`` already does: the kernel then
+    runs 2048-token flash tiles, so each row stops within 2048 tokens of its
+    own context. On trn2 at B=32 in a 9216 bucket that ran 615 us against
+    790 us at 1024-token tiles (and 670 us at 4096). A row never reads the
+    padding.
+
     Returns:
         The context in tokens: ``s_ctx`` when its resized block length is
         already at least 8, or when padding does not reach 8.
@@ -759,6 +768,11 @@ def padded_decode_context(
     def blk(s):
         return _resize_block_len(block_size, bs, q_heads, 1, s, kv_heads)
 
+    if live_rows:
+        for unit in (2048, 1024):
+            padded = -(-s_ctx // unit) * unit
+            if blk(padded) >= 8:
+                return padded
     if blk(s_ctx) >= 8:
         return s_ctx
     unit = 128 * block_size
@@ -766,3 +780,42 @@ def padded_decode_context(
     if live and padded > 8192:
         padded = -(-padded // 8192) * 8192
     return padded if blk(padded) >= 8 else s_ctx
+
+
+def live_rows_order(row_lens: Tensor) -> tuple[Tensor, Tensor]:
+    """Decode row order for per-row live KV (``decode_live_kv_rows``).
+
+    The decode kernel runs each batch tile of rows to the longest live context
+    in the tile, so rows of similar length should share a tile. This orders the
+    rows by descending ``row_lens`` (ties keep their order) and then deals the
+    sorted rows alternately to the two halves of the batch. With LNC2 batch
+    sharding each core takes one half, and the kernel runs tile ``t`` of both
+    cores to the same trip count, so tile ``t`` of each half then holds rows of
+    the same rank.
+
+    Uses comparisons and sums only (B x B), no sort op, so it runs in any graph.
+
+    Args:
+        row_lens: [B] live context per row.
+
+    Returns:
+        ``(order, dest)``, both [B] int64: the sorted batch is
+        ``x.index_select(0, order)``, and ``y_sorted.index_select(0, dest)``
+        puts a per-row result back in the original row order.
+
+    >>> order, dest = live_rows_order(torch.tensor([40, 9000, 1000, 9000]))
+    >>> order.tolist(), dest.tolist()
+    ([1, 2, 3, 0], [3, 0, 1, 2])
+    """
+    B = row_lens.shape[0]
+    key = row_lens.to(torch.int32)
+    idx = torch.arange(B, device=row_lens.device)
+    before = (key[None, :] > key[:, None]) | (
+        (key[None, :] == key[:, None]) & (idx[None, :] < idx[:, None])
+    )
+    rank = before.to(torch.int64).sum(dim=1)
+    half = (B + 1) // 2
+    dest = (rank % 2) * half + rank // 2
+    order = ((dest[None, :] == idx[:, None]).to(torch.int64) * idx[None, :]).sum(dim=1)
+    return order, dest
+
