@@ -254,7 +254,6 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
         yield
 
 
-S_DMA_T = 4  # chunk sub-tiles whose P is transposed by DMA; the rest by PE (balances DMA and PE)
 KT_MAX = 24  # 128-key tiles per chunk fold at most (fp32 scores fit 12 KB of PSUM)
 
 
@@ -314,7 +313,7 @@ def _chunk_folds(prior, C, qb):
     return folds
 
 
-def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
+def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli, s_dma):
     """Causal flash attention of chunk tile ``w``: query block ``qb`` of ``S`` q
     heads of one kv head, over that head's key-ordered KV ``kv`` (a generator).
 
@@ -391,12 +390,11 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
                 dst=ps, op=nl.exp, data=sm, reduce_op=nl.add, reduce_res=l_all[s][0:P_ROWS, j : j + 1], bias=negm
             )
             # DMA transpose of P in 512-key pieces (as nkilib CTE): no PE transposes, no PSUM copies.
-            for c4 in range(0, nkt if s < S_DMA_T else 0, SC // P_ROWS):
+            for c4 in range(0, nkt if s < s_dma else 0, SC // P_ROWS):
                 m4 = min(SC // P_ROWS, nkt - c4)
                 nisa.dma_transpose(
                     dst=pTb.ap([[nkt * W, P_ROWS], [1, 1], [W, m4], [1, P_ROWS]], offset=c4 * W + s * P_ROWS),
                     src=ps.ap([[FKf, P_ROWS], [1, 1], [P_ROWS, m4], [1, P_ROWS]], offset=c4 * P_ROWS),
-                    dge_mode=nisa.dge_mode.hwdge,
                 )
             p.append(ps)
             yield
@@ -404,15 +402,15 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
         o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
         for k in range(nkt):
             kt = a + k
-            if S_DMA_T < S:
+            if s_dma < S:
                 # Remaining sub-tiles: PE transposes into PSUM, copied into pTb.
                 pT_ps = nl.ndarray((P_ROWS, W), dtype=q_flat.dtype, buffer=nl.psum)
-                for s in range(S_DMA_T, S):
+                for s in range(s_dma, S):
                     nisa.nc_transpose(
                         dst=pT_ps[0:P_ROWS, s * P_ROWS : (s + 1) * P_ROWS], data=p[s][0:P_ROWS, k * P_ROWS : (k + 1) * P_ROWS]
                     )
-                c0 = k * W + S_DMA_T * P_ROWS
-                nisa.tensor_copy(dst=pTb[0:P_ROWS, c0 : (k + 1) * W], src=pT_ps[0:P_ROWS, S_DMA_T * P_ROWS : W])
+                c0 = k * W + s_dma * P_ROWS
+                nisa.tensor_copy(dst=pTb[0:P_ROWS, c0 : (k + 1) * W], src=pT_ps[0:P_ROWS, s_dma * P_ROWS : W])
             nisa.nc_matmul(
                 dst=o_ps, stationary=VT[0:P_ROWS, kt * D : (kt + 1) * D], moving=pTb[0:P_ROWS, k * W : (k + 1) * W],
                 accumulate=(k > 0),
@@ -540,6 +538,14 @@ def ragged_attention_kernel(
     # This core's work in two streams, decode and chunk, advanced in proportion
     # so decode KV DMA runs under chunk compute. Chunk tiles go to the core of
     # their kv head, which loads that head's chunk KV once.
+    # Chunk P^T by DMA transpose (SWDGE, the queue of the decode KV gathers)
+    # when this core's chunk P bytes exceed its decode KV bytes; by PE otherwise.
+    kvh_core = -(-(n_chunk_tiles // nqb if nqb else 0) // num_shard)
+    p_bytes = kvh_core * chunk_heads * sum(
+        min(P_ROWS, chunk_len - qb * P_ROWS) * (chunk_prior + min((qb + 1) * P_ROWS, chunk_len)) for qb in range(nqb)
+    ) * 2
+    dec_bytes = -(-n_dec_tiles // num_shard) * dec_groups * dec_folds * dec_nbf * bs * D * 2 * 2
+    s_dma = chunk_heads if p_bytes > dec_bytes else 0
     streams = [[], []]
     for kvh in range(n_chunk_tiles // nqb if nqb else 0):
         if kvh % num_shard != shard_id:
@@ -548,7 +554,7 @@ def ragged_attention_kernel(
         streams[0].append((_chunk_kv_steps(kvh * nqb, chunk_folds, chunk_nbf, k_blk, v_blk, chunk_kvrows, D, kv), chunk_folds))
         for qb in range(nqb):
             w = kvh * nqb + qb
-            gen = _chunk_tile_steps(w, qb, chunk_heads, chunk_heads * k_cache.shape[1], chunk_prior, chunk_len, q_flat, kv, out_flat, coli)
+            gen = _chunk_tile_steps(w, qb, chunk_heads, chunk_heads * k_cache.shape[1], chunk_prior, chunk_len, q_flat, kv, out_flat, coli, s_dma)
             streams[0].append((gen, _chunk_n_steps(chunk_heads, chunk_prior, chunk_len, qb)))
     for w in range(n_dec_tiles):
         if w % num_shard == shard_id:
