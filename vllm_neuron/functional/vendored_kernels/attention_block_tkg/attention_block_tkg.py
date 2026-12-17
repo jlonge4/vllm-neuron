@@ -58,6 +58,7 @@ except ImportError:
 from nki.isa.constants import oob_mode
 
 from nkilib.core.attention.attention_tkg import AttnTKGConfig, attention_tkg
+from .attention_tkg_live import attention_tkg as attention_tkg_live
 from nkilib.core.attention.attention_tkg_seq_packed import attention_tkg_seq_packed
 from nkilib.core.attention.attention_tkg_utils import is_batch_sharded, is_fp8_e4m3, is_qk_swapped
 from nkilib.core.embeddings.rope import RoPE_sbuf
@@ -998,6 +999,28 @@ def attention_block_tkg(
                 accumulator_partial_route_table=seq_packed_accumulator_partial_route_table,
                 accumulator_group_state_route_table=seq_packed_accumulator_group_state_route_table,
                 dtype_mode=dtype_mode,
+            )
+        elif max_context_len is not None:
+            # Live KV: small flash-attention tiles so the dynamic early exit
+            # stops near the longest live context (see attention_tkg_live).
+            attention_tkg_live(
+                q=Q_folded,
+                k_active=K_folded,
+                v_active=V_folded,  # Attention_tkg() wants V @ HBM
+                k_prior=k_prior,
+                v_prior=v_prior,
+                mask=mask_folded,
+                out=attn_out,  # OUT
+                cfg=attn_cfg,
+                sbm=sbm,
+                rope_pos_ids=pos_ids_folded,  # attention_tkg uses rope_pos_ids for in-kernel causal mask generation
+                start_pos_ids=swa_start_pos_ids_folded,
+                sink=sink_folded,
+                active_blocks_table=active_blocks_table_folded,
+                max_context_len=max_context_len,
+                dtype_mode=dtype_mode,
+                cp_softmax_stats_out=cp_softmax_stats_out,
+                active_mask=active_mask_folded,
             )
         else:
             attention_tkg(
