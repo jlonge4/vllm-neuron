@@ -9,6 +9,13 @@ the paged cache in XLA at block granularity and runs ``attention_cte`` once,
 with the prefix as ``k_prior`` / ``v_prior`` and ``prior_used_len`` set to the
 cached length. The prior length is static (the graph's prior bucket); the
 cached length masks the rest at run time, so it needs no block alignment.
+
+With ``runtime_segment`` (``NeuronConfig.prefill_runtime_prior``) the chunk
+instead runs the vendored runtime-prior kernel
+(``vendored_kernels/runtime_prior``): it reads only the live prior blocks from
+the paged cache and loops over ``ceil(cached / runtime_segment)`` prior
+segments, a count held in a device register, so the prior bucket only sizes
+the block table and a short prior costs only its own length.
 """
 
 from typing import Optional
@@ -17,6 +24,11 @@ import torch
 from torch import Tensor
 
 from vllm_neuron.functional.attention.attention_cte import flash_attention
+from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.functional.attention.runtime_prior import (
+    runtime_prior_attention,
+    runtime_prior_kernel_usable,
+)
 
 
 def gather_paged_prior(
@@ -118,6 +130,7 @@ def prefix_flash_attention(
     v: Optional[Tensor] = None,
     tp_out: bool = True,
     chunk_valid: Optional[Tensor] = None,
+    runtime_segment: int = 0,
 ) -> Tensor:
     """Causal attention of a chunk over its paged cached prefix and itself.
 
@@ -145,12 +158,34 @@ def prefix_flash_attention(
         chunk_valid: ``[T]`` bool of real rows. When given (and ``k`` / ``v``
             are not), the chunk is block-aligned and its K/V are read back one
             block per DMA (``gather_paged_chunk``) instead of per token.
+        runtime_segment: Positive: run the runtime-prior kernel with this
+            prior segment (a multiple of the block size) when the device
+            kernel can run; ``prior_len`` then only bounds the prefix. The
+            kernel reads the chunk's K/V from the cache, so the chunk must
+            start on a KV block, as for segmented prefill. On CPU the torch
+            reference of the kernel runs; on device, a shape the kernel does
+            not take runs the static path below, which gives the same result.
 
     Returns:
         Attention output in the ``tp_out`` layout.
     """
     if k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         raise NotImplementedError("prefix_flash_attention supports a bf16 KV cache only")
+    if runtime_segment and (
+        not can_run_kernel(q)
+        or runtime_prior_kernel_usable(q, runtime_segment, k_cache.shape[2])
+    ):
+        # On CPU this is the torch reference of the kernel's segment loop.
+        return runtime_prior_attention(
+            q,
+            k_cache,
+            v_cache,
+            block_table,
+            cached_seq_len,
+            segment=runtime_segment,
+            scale=scale,
+            tp_out=tp_out,
+        )
     T = q.shape[1]
     if k is None:
         k = (gather_paged_chunk(k_cache, block_table, cached_seq_len, T, chunk_valid)

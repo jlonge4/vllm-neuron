@@ -4000,6 +4000,9 @@ class NeuronModelRunnerV2:
                 prefix_flash=bool(
                     model_input.kv_segment_size and self.prefix_flash_enabled()
                 ),
+                runtime_prior_segment=self.runtime_prior_segment(
+                    model_input.kv_segment_size
+                ),
             )
         if model_input.is_prefill:
             max_query_len = model_input.padded_num_tokens
@@ -4035,6 +4038,9 @@ class NeuronModelRunnerV2:
             prefix_flash=bool(
                 model_input.is_prefill and self.prefix_flash_enabled()
             ),
+            runtime_prior_segment=self.runtime_prior_segment(
+                    model_input.kv_segment_size
+                ),
         )
         return metadata
 
@@ -6256,7 +6262,7 @@ class NeuronModelRunnerV2:
         )
 
     def prefix_prior_buckets(self) -> list[int]:
-        """The static prior lengths of the prefix flash graphs, ascending.
+        """The prior lengths of the prefix flash graphs, ascending.
 
         ``NeuronConfig.prefix_prior_buckets`` when set, else the chunk size
         times 1, 2, 4, ... up to the chunk multiple that holds
@@ -6264,7 +6270,20 @@ class NeuronModelRunnerV2:
         mixed batching, else the largest prefill bucket. The kernel masks the
         unused prior by the runtime prefix length, so a doubling list keeps
         the graph count logarithmic in max_model_len at most 2x prior work.
+
+        With ``NeuronConfig.prefill_runtime_prior`` the first bucket is the
+        runtime-prior bucket: one graph whose kernel loops over the live prior
+        segments only, so it serves every prefix up to its length. It holds
+        ``max_model_len`` (one bucket in all), or with
+        ``prefill_runtime_prior_max`` that many tokens, and the static buckets
+        above it serve the longer priors.
         """
+        runtime = self.runtime_prior_bucket()
+        if runtime:
+            return [runtime, *(b for b in self._static_prefix_prior_buckets() if b > runtime)]
+        return self._static_prefix_prior_buckets()
+
+    def _static_prefix_prior_buckets(self) -> list[int]:
         config = self.neuron_config
         if getattr(config, "prefix_prior_buckets", None):
             return list(config.prefix_prior_buckets)
@@ -6279,6 +6298,47 @@ class NeuronModelRunnerV2:
             bucket *= 2
         buckets.append(top)
         return buckets
+
+    def runtime_prior_bucket(self) -> int:
+        """The prior bucket of the runtime-prior graph, or 0 when off.
+
+        ``max_model_len``, capped at ``prefill_runtime_prior_max`` when set,
+        rounded up to whole prior segments.
+        """
+        segment = self._runtime_prior_kernel_segment()
+        if not segment:
+            return 0
+        limit = max(self.max_model_len, 1)
+        cap = getattr(self.neuron_config, "prefill_runtime_prior_max", None)
+        if cap:
+            limit = min(limit, cap)
+        return -(-limit // segment) * segment
+
+    def runtime_prior_segment(self, prior_bucket: int | None = None) -> int:
+        """The prior segment of the runtime-prior chunk kernel, or 0 when off.
+
+        Positive with ``NeuronConfig.prefill_runtime_prior`` and prefix flash
+        on, for the runtime-prior bucket (or any bucket when ``prior_bucket``
+        is None): the configured KV segment size
+        (``kv_segment_size_buckets[0]``), which must hold whole KV blocks. The
+        prefix flash chunk then attends over ``ceil(cached / segment)`` prior
+        segments read from the paged cache instead of a static, masked prior
+        bucket. Static buckets above ``prefill_runtime_prior_max`` get 0.
+        """
+        segment = self._runtime_prior_kernel_segment()
+        if not segment:
+            return 0
+        if prior_bucket is not None and prior_bucket != self.runtime_prior_bucket():
+            return 0
+        return segment
+
+    def _runtime_prior_kernel_segment(self) -> int:
+        if not (
+            getattr(self.neuron_config, "prefill_runtime_prior", False)
+            and self.prefix_flash_enabled()
+        ):
+            return 0
+        return int(self.kv_segment_size)
 
     def prefix_prior_bucket(self, cached: int) -> int:
         """The smallest prior bucket that holds a cached prefix of ``cached`` tokens."""

@@ -95,6 +95,7 @@ def build_attention_metadata(
     swa_kv_pos_offsets: "Sequence[torch.Tensor | None] | None" = None,
     recurrent_metadata: "Sequence[dict[str, torch.Tensor] | None] | None" = None,
     prefix_flash: bool = False,
+    runtime_prior_segment: int = 0,
 ) -> dict[str, dict]:
     """Build per-layer metadata for attention and recurrent model execution.
 
@@ -130,6 +131,10 @@ def build_attention_metadata(
         prefix_flash: With a positive ``kv_segment_size``, mark the step for
             ``prefix_flash_attention``; ``kv_segment_size`` is then its prior
             bucket.
+        runtime_prior_segment: With ``prefix_flash``, a positive value runs
+            the runtime-prior chunk kernel with this prior segment
+            (``NeuronConfig.prefill_runtime_prior``); the prior bucket then
+            only sizes the block table.
 
     Returns:
         A mapping from layer name to its group's shared metadata dictionary,
@@ -169,6 +174,8 @@ def build_attention_metadata(
                 # kv_segment_size is then the static prior bucket of
                 # prefix_flash_attention (NeuronConfig.prefill_prefix_flash).
                 per_layer["prefix_flash"] = True
+                if runtime_prior_segment:
+                    per_layer["runtime_prior_segment"] = int(runtime_prior_segment)
         if recurrent_metadata is not None:
             transition_metadata = recurrent_metadata[group_idx]
             if transition_metadata is not None:
@@ -195,6 +202,7 @@ def build_mixed_attention_metadata(
     decode_block_tables: Sequence[torch.Tensor],
     decode_slot_mappings: Sequence[torch.Tensor],
     prefix_flash: bool = False,
+    runtime_prior_segment: int = 0,
 ) -> dict[str, dict]:
     """Build per-layer metadata for a mixed step (one chunk next to decode rows).
 
@@ -227,6 +235,8 @@ def build_mixed_attention_metadata(
         decode_slot_mappings: Per group ``[B]`` int64 decode KV-write slots.
         prefix_flash: Mark the chunk for ``prefix_flash_attention`` when
             ``kv_segment_size`` is positive.
+        runtime_prior_segment: Prior segment of the runtime-prior chunk
+            kernel, or 0 (see ``build_attention_metadata``).
 
     Returns:
         A mapping from layer name to its group's mixed metadata dict.
@@ -241,6 +251,7 @@ def build_mixed_attention_metadata(
         kv_segment_size=kv_segment_size,
         slot_mappings=chunk_slot_mappings,
         prefix_flash=prefix_flash,
+        runtime_prior_segment=runtime_prior_segment,
     )
     # A mixed chunk always starts on a KV block (_prepare_mixed_model_input
     # raises otherwise), so prefix_flash_attention may read it back per block.
