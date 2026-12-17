@@ -778,3 +778,41 @@ def padded_decode_context(
     if live and padded > 8192:
         padded = -(-padded // 8192) * 8192
     return padded if blk(padded) >= 8 else s_ctx
+
+
+def live_rows_order(row_lens: Tensor) -> tuple[Tensor, Tensor]:
+    """Decode row order for per-row live KV (``decode_live_kv_rows``).
+
+    The decode kernel runs each batch tile of rows to the longest live context
+    in the tile, so rows of similar length should share a tile. This orders the
+    rows by descending ``row_lens`` (ties keep their order) and then deals the
+    sorted rows alternately to the two halves of the batch. With LNC2 batch
+    sharding each core takes one half, and the kernel runs tile ``t`` of both
+    cores to the same trip count, so tile ``t`` of each half then holds rows of
+    the same rank.
+
+    Uses comparisons and sums only (B x B), no sort op, so it runs in any graph.
+
+    Args:
+        row_lens: [B] live context per row.
+
+    Returns:
+        ``(order, dest)``, both [B] int64: the sorted batch is
+        ``x.index_select(0, order)``, and ``y_sorted.index_select(0, dest)``
+        puts a per-row result back in the original row order.
+
+    >>> order, dest = live_rows_order(torch.tensor([40, 9000, 1000, 9000]))
+    >>> order.tolist(), dest.tolist()
+    ([1, 2, 3, 0], [3, 0, 1, 2])
+    """
+    B = row_lens.shape[0]
+    key = row_lens.to(torch.int32)
+    idx = torch.arange(B, device=row_lens.device)
+    before = (key[None, :] > key[:, None]) | (
+        (key[None, :] == key[:, None]) & (idx[None, :] < idx[:, None])
+    )
+    rank = before.to(torch.int64).sum(dim=1)
+    half = (B + 1) // 2
+    dest = (rank % 2) * half + rank // 2
+    order = ((dest[None, :] == idx[:, None]).to(torch.int64) * idx[None, :]).sum(dim=1)
+    return order, dest

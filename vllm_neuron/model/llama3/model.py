@@ -66,6 +66,11 @@ logger = logging.getLogger(__name__)
 # one mask geometry across layers (true for llama3's single full-attention group;
 # a hybrid/SWA model with per-group block_size/window would need a per-group key).
 _DECODE_MASK_CACHE_KEY = "_cached_decode_mask"
+# decode_live_kv_rows: decode rows per attention batch tile. Each tile runs to
+# its longest row; with the rows in live-length order (NF.live_rows_order) 8
+# rows keep tiles uniform while the per-tile fixed work stays small (fewer rows
+# per tile multiply the Q loads, transposes and stores per tile).
+_LIVE_ROWS_SEQS_PER_TILE = 8
 
 
 def _validate_dcp_prefill_kv_cache(
@@ -923,6 +928,7 @@ class LlamaAttention(nn.Module):
             live_kw = dict(
                 pos_ids=pos_dec.view(B, 1).to(torch.float32),
                 row_context_lens=(pos_dec + 1).clamp(max=S_ctx).to(torch.int32),
+                live_seqs_per_tile=_LIVE_ROWS_SEQS_PER_TILE,
             )
             attention_mask = None
         elif self.mixed_decode_live_kv:
@@ -1467,6 +1473,7 @@ class LlamaAttention(nn.Module):
                 row_context_lens=(pos_rows[:, 0] + S_decode)
                 .clamp(max=S_ctx)
                 .to(torch.int32),
+                live_seqs_per_tile=_LIVE_ROWS_SEQS_PER_TILE,
             )
             attention_mask = None
         elif live_kv and not dcp_decode_active:
@@ -1801,6 +1808,24 @@ def _mixed_sequence_parallel_on(config) -> bool:
     """Whether mixed steps run sequence parallel (``mixed_sequence_parallel``)."""
     nc = getattr(config, "neuron_config", None)
     return bool(nc is not None and getattr(nc, "mixed_sequence_parallel", False))
+
+
+def _reorder_decode_metadata(attn_metadata, order):
+    """Per-layer decode metadata with the rows of each block table and slot
+    mapping taken in ``order``. Layers that share one metadata dict share the
+    reordered copy, so each table is gathered once."""
+    out, done = {}, {}
+    for name, meta in attn_metadata.items():
+        if not isinstance(meta, dict) or "block_table_tensor" not in meta:
+            out[name] = meta
+            continue
+        if id(meta) not in done:
+            new = dict(meta)
+            new["block_table_tensor"] = meta["block_table_tensor"].index_select(0, order)
+            new["slot_mapping"] = meta["slot_mapping"].index_select(0, order)
+            done[id(meta)] = new
+        out[name] = done[id(meta)]
+    return out
 
 
 def _is_mixed_step(attn_metadata) -> bool:
@@ -2147,6 +2172,27 @@ class LlamaModel(nn.Module):
         # are collected for the draft model.  Empty until the drafter sets them.
         self.aux_hidden_state_layers = []
 
+    def _sorts_live_rows(self, input_ids, attn_metadata) -> bool:
+        """Whether this step runs its decode rows in live-length order.
+
+        Plain decode steps only (one token per row, no mixed step), with
+        decode_live_kv_rows on and TP only: no attention DP, DCP, embedding DP
+        or MLP DP (their layouts split the batch), no Eagle3 aux states.
+        """
+        attn = self.layers[0].self_attn
+        meta = attn_metadata["layers.0.self_attn"]
+        return (
+            getattr(attn, "decode_live_kv_rows", False)
+            and getattr(attn, "dcp_size", 1) == 1
+            and getattr(attn, "attention_dp_size", 1) == 1
+            and meta.get("slot_mapping") is not None
+            and self.embedding_dp_size == 1
+            and self.mlp_dp_group.world_size == 1
+            and not self.aux_hidden_state_layers
+            and not _is_mixed_step(attn_metadata)
+            and input_ids.shape[0] == meta["block_table_tensor"].shape[0]
+        )
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -2171,6 +2217,19 @@ class LlamaModel(nn.Module):
             and _is_mixed_step(attn_metadata)
         )
         sp = is_prefill or mixed_sp
+
+        # Per-row live KV (decode_live_kv_rows): run the decode rows ordered by
+        # live length so the decode kernel's batch tiles hold rows of similar
+        # length (see NF.live_rows_order); the final hidden states go back to
+        # the original row order below.
+        rows_dest = None
+        if not sp and self._sorts_live_rows(input_ids, attn_metadata):
+            order, rows_dest = NF.live_rows_order(positions)
+            input_ids = input_ids.index_select(0, order)
+            positions = positions.index_select(0, order)
+            if adapter_ids is not None:
+                adapter_ids = adapter_ids.index_select(0, order)
+            attn_metadata = _reorder_decode_metadata(attn_metadata, order)
 
         # >>> PARALLELISM: Embedding DP — gather input_ids (tiny, just token IDs) <<<
         if not sp and self.embedding_dp_size > 1:
@@ -2229,6 +2288,8 @@ class LlamaModel(nn.Module):
             )
 
         hidden_states = self.norm(hidden_states)
+        if rows_dest is not None:
+            hidden_states = hidden_states.index_select(0, rows_dest)
 
         # >>> PARALLELISM: SP - all-gather to reconstruct full sequence <<<
         if sp and self.world_size > 1:

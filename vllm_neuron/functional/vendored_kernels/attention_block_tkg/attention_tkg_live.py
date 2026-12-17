@@ -80,6 +80,7 @@ _logger = get_logger("attention_tkg")
 
 _LIVE_FA_TILES = (2048, 1024, 512)
 _NKILIB_FA_TILE = 8 * 1024
+_ROW_LENS_MAX_BATCH_TILES = 4
 
 
 def _live_uses_flash_attention(cfg_flag: bool, s_prior: int) -> tuple[bool, int]:
@@ -527,7 +528,12 @@ def attention_tkg(
             f"row_context_lens must be [B, 1] = {(cfg.bs, 1)}, got {tuple(row_context_lens.shape)}",
         )
         if live_rows_per_tile > 0:
-            batch_tile_size = min(batch_tile_size, live_rows_per_tile)
+            # At most _ROW_LENS_MAX_BATCH_TILES dynamic batch tiles per core. Each tile pays fixed work
+            # (Q load, transposes, final store) and dynamic-loop overhead; on trn2 with rows in
+            # live-length order, 4 tiles per core beat 8 at B=128 and 2 beat 4 at B=32. Also, 16 tiles
+            # with different trip counts hung the device (execution timeout; B=32, one batch per tile).
+            rows_per_tile = max(live_rows_per_tile, div_ceil(atp.bs_per_nc, _ROW_LENS_MAX_BATCH_TILES))
+            batch_tile_size = min(batch_tile_size, rows_per_tile)
     num_batch_tiles = div_ceil(atp.bs_per_nc, batch_tile_size)
 
     # Pre-compute dynamic FA trip count (outside batch loop — doesn't depend on batch tile)

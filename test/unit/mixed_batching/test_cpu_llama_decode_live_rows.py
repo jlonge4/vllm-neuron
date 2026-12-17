@@ -253,3 +253,23 @@ def test_decode_live_rows_equals_stock_decode(tiny_checkpoint, pad):
                 rtol=3e-2,
                 msg=lambda m, i=i, rank=rank: f"rank {rank} cache {i}: {m}",
             )
+
+
+@pytest.mark.parametrize("B", [1, 2, 7, 8, 32, 128])
+def test_live_rows_order(B):
+    """The order is a permutation, ``dest`` inverts it, and each half of the
+    reordered batch is in descending live length, rank by rank across the
+    halves (row t of the first half is never shorter than row t of the second)."""
+    import vllm_neuron.functional as NF
+
+    g = torch.Generator().manual_seed(B)
+    lens = torch.tensor([40, 1000, 9000, 3000])[torch.randint(0, 4, (B,), generator=g)]
+    order, dest = NF.live_rows_order(lens)
+    assert sorted(order.tolist()) == list(range(B))
+    assert torch.equal(order.index_select(0, dest), torch.arange(B))
+    s = lens.index_select(0, order)
+    half = (B + 1) // 2
+    first, second = s[:half], s[half:]
+    assert torch.equal(first, first.sort(descending=True).values)
+    assert torch.equal(second, second.sort(descending=True).values)
+    assert bool((first[: second.shape[0]] >= second).all())
