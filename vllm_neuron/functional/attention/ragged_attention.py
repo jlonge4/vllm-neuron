@@ -313,18 +313,19 @@ def _chunk_folds(prior, C, qb):
     return folds
 
 
-def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli, s_dma):
+def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, qpos, kv, out_flat, zero, s_dma):
     """Causal flash attention of chunk tile ``w``: query block ``qb`` of ``S`` q
     heads of one kv head, over that head's key-ordered KV ``kv`` (a generator).
 
-    Key tiles of 128 past the block's last position are skipped; only the (at
-    most two) key tiles holding positions >= its first position get the causal
-    bias. Softmax and PV per fold of key tiles, folds combined (split-K).
+    ``prior`` is the static prior bucket: key tiles past the block's last
+    position for that prior are skipped. The runtime prior (at most the
+    bucket) enters only through the row positions ``qpos``: every key tile is
+    masked to ``key <= position`` by ``range_select``, in the same Vector pass
+    as the row max. Softmax and PV per fold of key tiles, folds combined
+    (split-K).
     """
     D = q_flat.shape[1]
     W = S * P_ROWS
-    q0 = prior + qb * P_ROWS
-    kd0 = q0 // P_ROWS  # first key tile that needs the mask
     folds = _chunk_folds(prior, C, qb)
     nact = len(folds)
     # Static rows: chunk token t, q head h is row t * nh + h; the S heads of
@@ -336,9 +337,9 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli, s_dma)
     if nrow < P_ROWS:
         nisa.memset(dst=q4, value=0.0)
     nisa.dma_copy(dst=q4[0:nrow, 0 : S * D], src=q_flat.ap(pattern=[[nh * D, nrow], [1, S * D]], offset=row0))
+    # Runtime positions of the block's rows (the same for all S heads).
     qp0 = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.iota(dst=qp0, pattern=[[1, 1]], offset=q0, channel_multiplier=1)
-    qp = [qp0]
+    nisa.dma_copy(dst=qp0, src=qpos[w * W : w * W + P_ROWS, 0:1])
     qT = []
     for s in range(S):
         qT_ps = nl.ndarray((D, P_ROWS), dtype=q_flat.dtype, buffer=nl.psum)
@@ -352,16 +353,6 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli, s_dma)
     oT_all = nl.ndarray((D, nact * W), dtype=nl.float32, buffer=nl.sbuf)
     for j, (a, b) in enumerate(folds):
         FKf = (b - a) * P_ROWS
-        d0 = max(a, kd0)
-        if d0 < b:
-            # Causal bias of key tiles d0..b-1, once (sub-tiles share positions).
-            nd = (b - d0) * P_ROWS
-            qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=qrel, data=qp[0], op0=nl.subtract, operand0=float(d0 * P_ROWS))
-            bias = nl.ndarray((P_ROWS, nd), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(
-                dst=bias, data=coli[0:P_ROWS, 0:nd], op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG
-            )
         nkt = b - a
         # P^T of the fold for PV: key tile k, sub-tile s at columns k * W + s * 128.
         pTb = nl.ndarray((P_ROWS, nkt * W), dtype=q_flat.dtype, buffer=nl.sbuf)
@@ -372,7 +363,6 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli, s_dma)
             nch = -(-FKf // SC)
             mpart = nl.ndarray((P_ROWS, nch), dtype=nl.float32, buffer=nl.sbuf)
             sm = nl.ndarray((P_ROWS, FKf), dtype=nl.float32, buffer=nl.sbuf)
-            c0 = (d0 - a) * P_ROWS
             for ci in range(nch):
                 c = ci * SC
                 n = min(SC, FKf - c)
@@ -382,15 +372,10 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli, s_dma)
                     stationary=qT[s],
                     moving=KT[0:D, a * P_ROWS + c : a * P_ROWS + c + n],
                 )
-                lo = max(c, c0)
-                if d0 < b and lo < c + n:
-                    nisa.tensor_tensor(
-                        dst=s_ps[0:P_ROWS, lo - c : n], data1=s_ps[0:P_ROWS, lo - c : n],
-                        data2=bias[0:P_ROWS, lo - c0 : c + n - c0], op=nl.add,
-                    )
-                nisa.tensor_scalar_reduce(
-                    dst=sm[0:P_ROWS, c : c + n], data=s_ps[0:P_ROWS, 0:n], op0=nl.multiply, operand0=1.0,
-                    reduce_op=nl.maximum, reduce_res=mpart[0:P_ROWS, ci : ci + 1],
+                nisa.range_select(
+                    dst=sm[0:P_ROWS, c : c + n], on_true_tile=s_ps[0:P_ROWS, 0:n],
+                    comp_op0=nl.greater_equal, comp_op1=nl.less_equal, bound0=zero, bound1=qp0,
+                    reduce_op=nl.maximum, reduce_res=mpart[0:P_ROWS, ci : ci + 1], range_start=a * P_ROWS + c,
                 )
             nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, j : j + 1], op=nl.maximum, data=mpart, axis=(1,))
             negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -540,9 +525,8 @@ def ragged_attention_kernel(
     out_flat = nl.ndarray((R, D), dtype=q_flat.dtype, buffer=nl.shared_hbm)
     bs = k_cache.shape[2]
     nqb = -(-chunk_len // P_ROWS)
-    # Column index 0..255 (fp32) for the causal bias of a chunk tile's diagonal key tiles.
-    coli = nl.ndarray((P_ROWS, 2 * P_ROWS), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.iota(dst=coli, pattern=[[1, 2 * P_ROWS]], offset=0, channel_multiplier=0)
+    zero = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(dst=zero, value=0.0)
     keypos = nl.ndarray((P_ROWS, bs * dec_nbf), dtype=nl.float32, buffer=nl.sbuf)
     nisa.iota(dst=keypos, pattern=[[1, bs], [bs, dec_nbf]], offset=0, channel_multiplier=0)
     # This core's work in two streams, decode and chunk, advanced in proportion
@@ -564,7 +548,7 @@ def ragged_attention_kernel(
         streams[0].append((_chunk_kv_steps(kvh * nqb, chunk_folds, chunk_nbf, k_blk, v_blk, chunk_kvrows, D, kv), chunk_folds))
         for qb in range(nqb):
             w = kvh * nqb + qb
-            gen = _chunk_tile_steps(w, qb, chunk_heads, chunk_heads * k_cache.shape[1], chunk_prior, chunk_len, q_flat, kv, out_flat, coli, s_dma)
+            gen = _chunk_tile_steps(w, qb, chunk_heads, chunk_heads * k_cache.shape[1], chunk_prior, chunk_len, q_flat, chunk_qpos, kv, out_flat, zero, s_dma)
             streams[0].append((gen, _chunk_n_steps(chunk_heads, chunk_prior, chunk_len, qb)))
     for w in range(n_dec_tiles):
         if w % num_shard == shard_id:
@@ -587,15 +571,22 @@ def ragged_attention_kernel(
     return out_flat
 
 
-def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, nh, nkv, block_size, dec_groups=32):
+def build_tables(
+    C, prior, chunk_block_table, dec_positions, dec_block_tables, nh, nkv, block_size, dec_groups=32, prior_bucket=None
+):
     """Host-side work tables (numpy) for ``ragged_attention_kernel``.
 
     Rows: chunk tokens ``0..C-1`` then decode tokens ``C..C+B-1``; q row of
     token ``t`` head ``h`` is ``t * nh + h``; row ``(C + B) * nh`` is spare.
     Chunk tiles: 128 chunk tokens of the ``nh / nkv`` q heads of one kv head. Decode tiles: ``dec_groups``
     decode items (one decode token, the ``nh / nkv`` q heads of one kv head)
-    of ``128 / dec_groups`` rows each.
+    of ``128 / dec_groups`` rows each. ``prior_bucket`` (at least ``prior``,
+    default ``prior``) is the static prior the chunk plan is built for; the
+    runtime ``prior`` enters only the positions.
     """
+    if prior_bucket is None:
+        prior_bucket = prior
+    assert prior_bucket >= prior
     g = nh // nkv
     B = len(dec_positions)
     spare = (C + B) * nh
@@ -615,7 +606,7 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
         b = np.where(i < used, bt_row[np.minimum(i, max(used - 1, 0))], bt_row[0])
         return (b.astype(np.int64) * nkv + kvh).astype(np.int32)
 
-    chunk_folds, chunk_nbf = fold_shape(-(-(prior + C) // block_size))
+    chunk_folds, chunk_nbf = fold_shape(-(-(prior_bucket + C) // block_size))
     cq, cp, ckv = [], [], []
     for kvh in range(nkv):
         for blk in range(-(-C // P_ROWS)):
@@ -656,6 +647,6 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
     return dict(
         chunk_qrows=col(cq, np.int32), chunk_qpos=col(cp, np.float32), chunk_kvrows=tile_ids(ckv, 1, chunk_folds, chunk_nbf),
         dec_qrows=col(dq, np.int32), dec_qpos=col(dp, np.float32), dec_kvrows=tile_ids(dkv, dec_groups, dec_folds, dec_nbf),
-        n_chunk_tiles=len(ckv), chunk_heads=g, chunk_folds=chunk_folds, chunk_nbf=chunk_nbf, chunk_prior=prior, chunk_len=C,
+        n_chunk_tiles=len(ckv), chunk_heads=g, chunk_folds=chunk_folds, chunk_nbf=chunk_nbf, chunk_prior=prior_bucket, chunk_len=C,
         n_dec_tiles=n_dec_tiles, dec_groups=dec_groups, dec_folds=dec_folds, dec_nbf=dec_nbf,
     )

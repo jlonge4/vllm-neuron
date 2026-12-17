@@ -96,11 +96,18 @@ def _pairs(axes, valid):
 MODEL_CONFIG = [(128, 0, 4, 256), (256, 64, 8, 512), (256, 1056, 32, 2048)]
 
 
-@pytest.mark.parametrize("C,prior,B,ctx", MODEL_CONFIG + _pairs(AXES, _valid))
-def test_ragged_attention_simulated(C, prior, B, ctx, monkeypatch):
+# Runtime prior below the static prior bucket (C, prior, B, ctx, bucket): the
+# graph is built for the bucket, the positions carry the real prior.
+BUCKETED = [(100, 0, 1, 33, 512), (300, 5, 7, 700, 1024), (128, 32, 0, 1, 1056), (1024, 1000, 32, 2048, 2048)]
+
+
+@pytest.mark.parametrize(
+    "C,prior,B,ctx,bucket", [c + (None,) for c in MODEL_CONFIG + _pairs(AXES, _valid)] + BUCKETED
+)
+def test_ragged_attention_simulated(C, prior, B, ctx, bucket, monkeypatch):
     monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
     kc, vc, cbt, dbt, pos, q = _case(C, prior, B, ctx, seed=C + prior + B)
-    tab = build_tables(C, prior, cbt, pos, dbt, NH, NKV, BS)
+    tab = build_tables(C, prior, cbt, pos, dbt, NH, NKV, BS, prior_bucket=bucket)
     q_flat = np.concatenate([q.reshape(-1, D), np.zeros((1, D), q.dtype)])
     ints = {k: tab[k] for k in ("n_chunk_tiles", "chunk_heads", "chunk_folds", "chunk_nbf", "chunk_prior", "chunk_len", "n_dec_tiles", "dec_groups", "dec_folds", "dec_nbf")}
     out = nki.simulate(ragged_attention_kernel)(
