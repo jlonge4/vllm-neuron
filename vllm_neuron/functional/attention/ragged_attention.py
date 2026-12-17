@@ -330,12 +330,12 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
     # Static rows: chunk token t, q head h is row t * nh + h; the S heads of
     # kv head kvh are contiguous, so one strided DMA moves all S heads.
     kvh = w // -(-C // P_ROWS)
-    n = min(P_ROWS, C - qb * P_ROWS)
+    nrow = min(P_ROWS, C - qb * P_ROWS)
     row0 = ((qb * P_ROWS) * nh + kvh * S) * D
     q4 = nl.ndarray((P_ROWS, S * D), dtype=q_flat.dtype, buffer=nl.sbuf)
-    if n < P_ROWS:
+    if nrow < P_ROWS:
         nisa.memset(dst=q4, value=0.0)
-    nisa.dma_copy(dst=q4[0:n, 0 : S * D], src=q_flat.ap(pattern=[[nh * D, n], [1, S * D]], offset=row0))
+    nisa.dma_copy(dst=q4[0:nrow, 0 : S * D], src=q_flat.ap(pattern=[[nh * D, nrow], [1, S * D]], offset=row0))
     qp0 = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.iota(dst=qp0, pattern=[[1, 1]], offset=q0, channel_multiplier=1)
     qp = [qp0]
@@ -404,7 +404,7 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
         nisa.tensor_copy(dst=oT_all[0:D, j * W : (j + 1) * W], src=o_ps)
     o4 = nl.ndarray((P_ROWS, S * D), dtype=out_flat.dtype, buffer=nl.sbuf)
     yield from _combine_folds(S, nact, W, D, m_all, l_all, oT_all, None, out_flat, o4)
-    nisa.dma_copy(dst=out_flat.ap(pattern=[[nh * D, n], [1, S * D]], offset=row0), src=o4[0:n, 0 : S * D])
+    nisa.dma_copy(dst=out_flat.ap(pattern=[[nh * D, nrow], [1, S * D]], offset=row0), src=o4[0:nrow, 0 : S * D])
 
 
 def _chunk_n_steps(S, prior, C, qb):
