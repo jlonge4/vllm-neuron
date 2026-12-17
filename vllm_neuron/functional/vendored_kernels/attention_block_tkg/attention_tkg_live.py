@@ -85,13 +85,18 @@ _NKILIB_FA_TILE = 8 * 1024
 def _live_uses_flash_attention(cfg_flag: bool, s_prior: int) -> tuple[bool, int]:
     """Flash-attention tiling for the live-KV path: (enabled, tile size).
 
-    Uses the largest tile of _LIVE_FA_TILES that divides s_prior and is smaller
-    than it; otherwise falls back to the nkilib rule (8K tiles above 8K).
+    Uses the largest tile of _LIVE_FA_TILES that divides s_prior, is smaller
+    than it, and holds whole resized cache blocks; otherwise falls back to the
+    nkilib rule (8K tiles above 8K). The block KV setup resizes the block length
+    to gcd(block_len, s_prior / p_max, ...) <= gcd(32, s_prior / 128), and every
+    tile must be a multiple of resized_block_len * p_max, so the tile must be a
+    multiple of gcd(32, s_prior // 128) * 128.
     """
     if not cfg_flag:
         return (False, _NKILIB_FA_TILE)
+    block_span = math.gcd(32, s_prior // 128) * 128
     for tile in _LIVE_FA_TILES:
-        if s_prior > tile and s_prior % tile == 0:
+        if s_prior > tile and s_prior % tile == 0 and tile % block_span == 0:
             return (True, tile)
     return (s_prior > _NKILIB_FA_TILE, _NKILIB_FA_TILE)
 
