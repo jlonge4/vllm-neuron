@@ -407,6 +407,10 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
             dp.append(np.full(r, big))
             dkv.append(kv_rows(dec_block_tables[0], 1, 0, dec_folds, dec_nbf))
     col = lambda xs, dt: np.concatenate(xs).astype(dt).reshape(-1, 1)
+    if not dq:
+        # No decode rows: zero decode tiles; one-row placeholder tables (never read).
+        dq, dp = [np.full(1, spare)], [np.full(1, big)]
+        dkv = [kv_rows(chunk_block_table, 1, 0, dec_folds, dec_nbf)] * dec_groups
 
     def tile_ids(xs, G, nfolds, nbf):
         # Per tile [nbf, G * nfolds]: row b, column g * nfolds + fo.
