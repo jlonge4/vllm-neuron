@@ -1400,6 +1400,7 @@ def attention_segmented_cte(
     kvp_prior_fully_visible: bool = False,
     allow_vector_exp: bool = True,
     token_rows: nl.NkiTensor | None = None,
+    sbuf_base: int = 0,
 ):
     """
     Segmented attention computation with block-based KV cache and prefix caching.
@@ -1624,8 +1625,10 @@ def attention_segmented_cte(
 
     num_blocks_per_seg = prior_seg_size // block_size
 
-    # Initialize allocator
-    allocator = ModularAllocator(initial_address=0)
+    # Initialize allocator. sbuf_base > 0 leaves SBUF [0, sbuf_base) to another
+    # kernel traced into the same graph (mixed_attention runs the decode core
+    # there); every allocation of this kernel chains from this address.
+    allocator = ModularAllocator(initial_address=sbuf_base)
 
     # Pad block_tables internally so the fused partial-prior helper's
     # compile-time-traced one-past read at
