@@ -139,7 +139,11 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
         p.append(ps)
         l.append(ls)
 
-    # PV, transposed: O^T[:, group cols] += V_g[:, t] contracted with P^T[:, t, group cols].
+    if G > 1:
+        _pv_groups(w, G, nfolds, NBF, BS, D, p[0], l[0], v_blk, qrows, blocks, out_flat)
+        return
+
+    # PV, transposed: O^T[:, cols] += V[:, t] contracted with P^T[:, t, cols].
     o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
     for fo in range(nfolds):
         # pT column t * W + s * 128 + row: P^T of offset t, all sub-tiles side by side.
@@ -149,20 +153,19 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
                 pT_ps = nl.ndarray((NBF, P_ROWS), dtype=v_blk.dtype, buffer=nl.psum)
                 nisa.nc_transpose(dst=pT_ps, data=p[s][0:P_ROWS, fo * FK + t * NBF : fo * FK + (t + 1) * NBF])
                 nisa.tensor_copy(dst=pT[0:NBF, t * W + s * P_ROWS : t * W + (s + 1) * P_ROWS], src=pT_ps)
-        for g in range(G):
-            bidx = blocks(g, fo)
-            v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
-            nisa.dma_copy(
-                dst=v_sb,
-                src=v_blk.ap(pattern=[[BS * D, NBF], [1, BS * D]], offset=0, vector_offset=bidx, indirect_dim=0),
+        bidx = blocks(0, fo)
+        v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(
+            dst=v_sb,
+            src=v_blk.ap(pattern=[[BS * D, NBF], [1, BS * D]], offset=0, vector_offset=bidx, indirect_dim=0),
+        )
+        for t in range(BS):
+            nisa.nc_matmul(
+                dst=o_ps,
+                stationary=v_sb[0:NBF, t * D : (t + 1) * D],
+                moving=pT[0:NBF, t * W : (t + 1) * W],
+                accumulate=(fo > 0 or t > 0),
             )
-            for t in range(BS):
-                nisa.nc_matmul(
-                    dst=o_ps[0:D, g * rw : (g + 1) * rw],
-                    stationary=v_sb[0:NBF, t * D : (t + 1) * D],
-                    moving=pT[0:NBF, t * W + g * rw : t * W + (g + 1) * rw],
-                    accumulate=(fo > 0 or t > 0),
-                )
 
     oT = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=oT, src=o_ps)
@@ -175,6 +178,54 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
         nisa.tensor_scalar(dst=o, data=o_ps2, op0=nl.multiply, operand0=inv)
         nisa.dma_copy(
             dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qidx[s], indirect_dim=0),
+            src=o,
+        )
+
+
+def _pv_groups(w, G, nfolds, NBF, BS, D, p, l, v_blk, qrows, blocks, out_flat):
+    """PV of a packed tile (``G`` groups of ``r`` rows), one group at a time.
+
+    P is normalized first. Per group: stationary = the group's ``r`` P^T
+    columns of one offset ``t`` (``[NBF, r]``), moving = V of that offset
+    (``[NBF, D]``), accumulated over offsets and folds into ``O_g [r, D]``.
+    """
+    r = P_ROWS // G
+    FK = BS * NBF
+    inv = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.reciprocal(dst=inv, data=l)
+    pn = nl.ndarray((P_ROWS, nfolds * FK), dtype=v_blk.dtype, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=pn, data=p, op0=nl.multiply, operand0=inv)
+    # pT column (fo * BS + t) * 128 + row.
+    pT = nl.ndarray((NBF, nfolds * BS * P_ROWS), dtype=v_blk.dtype, buffer=nl.sbuf)
+    for fo in range(nfolds):
+        for t in range(BS):
+            pT_ps = nl.ndarray((NBF, P_ROWS), dtype=v_blk.dtype, buffer=nl.psum)
+            nisa.nc_transpose(dst=pT_ps, data=pn[0:P_ROWS, fo * FK + t * NBF : fo * FK + (t + 1) * NBF])
+            c0 = (fo * BS + t) * P_ROWS
+            nisa.tensor_copy(dst=pT[0:NBF, c0 : c0 + P_ROWS], src=pT_ps)
+    for g in range(G):
+        o_ps = nl.ndarray((r, D), dtype=nl.float32, buffer=nl.psum)
+        for fo in range(nfolds):
+            bidx = blocks(g, fo)
+            v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(
+                dst=v_sb,
+                src=v_blk.ap(pattern=[[BS * D, NBF], [1, BS * D]], offset=0, vector_offset=bidx, indirect_dim=0),
+            )
+            for t in range(BS):
+                c0 = (fo * BS + t) * P_ROWS + g * r
+                nisa.nc_matmul(
+                    dst=o_ps,
+                    stationary=pT[0:NBF, c0 : c0 + r],
+                    moving=v_sb[0:NBF, t * D : (t + 1) * D],
+                    accumulate=(fo > 0 or t > 0),
+                )
+        o = nl.ndarray((r, D), dtype=out_flat.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=o, src=o_ps)
+        qi = nl.ndarray((r, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=qi, src=qrows[w * P_ROWS + g * r : w * P_ROWS + (g + 1) * r, 0:1])
+        nisa.dma_copy(
+            dst=out_flat.ap(pattern=[[D, r], [1, D]], offset=0, vector_offset=qi, indirect_dim=0),
             src=o,
         )
 
