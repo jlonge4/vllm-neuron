@@ -653,7 +653,8 @@ def build_tables(
 
 
 def _fold_shape(nblocks):
-    """Fewest folds of at most ``MAX_NBF`` blocks; fold size a multiple of 16."""
+    """Fewest folds of at most ``MAX_NBF`` blocks; fold size a multiple of 16 (at least 16)."""
+    nblocks = max(1, nblocks)
     nf = max(1, -(-nblocks // MAX_NBF))
     return nf, -(-(-(-nblocks // nf)) // 16) * 16
 
