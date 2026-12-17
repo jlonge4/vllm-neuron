@@ -33,7 +33,7 @@ SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 P_ROWS = 128  # query rows per tile
 
 
-def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
+def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos, ident):
     """Attention of tile ``w``: ``S`` sub-tiles of 128 query rows sharing KV loads.
 
     A generator: it yields between steps (``_n_steps`` of them) so the
@@ -121,7 +121,7 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
         # positions (same tokens, different q heads).
         qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=qrel, data=qp[0], op0=nl.subtract, operand0=float(fo * FK))
-        bias = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
+        bias = nl.ndarray((P_ROWS, FK), dtype=q_flat.dtype, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=bias, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
         p = []
         for s in range(S):
@@ -135,10 +135,18 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                         moving=kT2[0:D, c * SC : (c + 1) * SC],
                         accumulate=(g > 0),
                     )
-            # Masked scores and their row max in one Vector pass.
+            # Causal bias added on the PE (identity stationary), then the scores
+            # leave PSUM with their row max in one Vector pass.
+            for c in range(FK // SC):
+                nisa.nc_matmul(
+                    dst=s_ps[0:P_ROWS, c * SC : (c + 1) * SC],
+                    stationary=ident,
+                    moving=bias[0:P_ROWS, c * SC : (c + 1) * SC],
+                    accumulate=True,
+                )
             sm = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.scalar_tensor_tensor(
-                dst=sm, data=s_ps, op0=nl.multiply, operand0=1.0, op1=nl.add, operand1=bias,
+            nisa.tensor_scalar_reduce(
+                dst=sm, data=s_ps, op0=nl.multiply, operand0=1.0,
                 reduce_op=nl.maximum, reduce_res=m_all[s][0:P_ROWS, fo : fo + 1],
             )
             negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -272,7 +280,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, fused mask+max).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, mask on the PE, fused evacuate+max).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
@@ -303,6 +311,11 @@ def ragged_attention_kernel(
     # Key position of each fold column relative to the fold start, built once
     # per fold size: fold fo compares it with (row position - fo * fold keys).
     bs = k_cache.shape[2]
+    # Identity [128, 128] (bf16) for adding the causal bias on the PE.
+    ident_f = nl.ndarray((P_ROWS, P_ROWS), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=ident_f, pattern=[[1, P_ROWS]], offset=0, channel_multiplier=-1)
+    ident = nl.ndarray((P_ROWS, P_ROWS), dtype=q_flat.dtype, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=ident, data=ident_f, op0=nl.equal, operand0=0.0)
     keypos = {}
     for nbf in sorted({chunk_nbf, dec_nbf}):
         keypos[nbf] = nl.ndarray((P_ROWS, bs * nbf), dtype=nl.float32, buffer=nl.sbuf)
@@ -312,7 +325,7 @@ def ragged_attention_kernel(
     streams = [[], []]
     for i, (w, S, G, nf, nbf, qr, qps, kvr) in enumerate(tiles):
         if i % num_shard == shard_id:
-            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf])
+            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf], ident)
             streams[int(G > 1)].append((gen, _n_steps(S, G, nf, bs)))
     total = [sum(n for _, n in st) for st in streams]
     done = [0, 0]
