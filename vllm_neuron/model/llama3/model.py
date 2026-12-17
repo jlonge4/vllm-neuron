@@ -442,6 +442,10 @@ class LlamaAttention(nn.Module):
         self.mixed_shared_projections = bool(
             config.neuron_config and config.neuron_config.mixed_shared_projections
         )
+        self.mixed_decode_live_kv = bool(
+            config.neuron_config
+            and getattr(config.neuron_config, "mixed_decode_live_kv", False)
+        )
         from vllm_neuron.parallel.neuron_parallel_state import (
             get_neuron_attention_dp_group,
             get_neuron_attention_dp_rank,
@@ -903,8 +907,23 @@ class LlamaAttention(nn.Module):
         # 4. Decode attention core on the decode rows.
         block_table = decode_meta["block_table_tensor"]
         S_ctx = decode_meta["max_blocks_per_seq"] * block_size
-        attention_mask = decode_all.get(_DECODE_MASK_CACHE_KEY)
-        if attention_mask is None:
+        live_kw = {}
+        if self.mixed_decode_live_kv:
+            # Live KV: the kernel masks from the positions (the prior of a row
+            # is its first pos tokens; the row's own K/V come from qkv_in) and
+            # runs its flash-attention loop to the longest live context only.
+            pos_dec = positions[C:]
+            live_kw = dict(
+                pos_ids=pos_dec.view(B, 1).to(torch.float32),
+                max_context_len=(pos_dec.max() + 1)
+                .clamp(max=S_ctx)
+                .to(torch.int32)
+                .reshape(1),
+            )
+            attention_mask = None
+        else:
+            attention_mask = decode_all.get(_DECODE_MASK_CACHE_KEY)
+        if attention_mask is None and not live_kw:
             attention_mask = NF.gen_attention_decode_mask(
                 pos_ids=positions[C:].view(1, B).to(torch.float32),
                 bs=B,
@@ -939,6 +958,7 @@ class LlamaAttention(nn.Module):
             out_in_sb=False,
             transposed_out=False,
             qkv_in=qkv[C:],
+            **live_kw,
         )[0]  # [B, Nh, Dh, 1]
         decode_attn = decode_attn.reshape(B, nh, dh).permute(1, 2, 0)  # [Nh, Dh, B]
 

@@ -237,6 +237,11 @@ class NeuronConfig:
     # rank on all C + B rows with one all-reduce per block.
     mixed_sequence_parallel: bool = False
     mixed_shared_projections: bool = False
+    # With mixed_shared_projections, the decode rows of a mixed step read only
+    # live KV: the decode kernel builds its causal mask from the positions and
+    # stops its flash-attention loop at the longest live context of the batch
+    # (a runtime trip count), instead of reading the whole context bucket.
+    mixed_decode_live_kv: bool = False
     # With segmented prefill on, also compile a full-prefill graph
     # (kv_segment_size 0, flash attention) for each prefill bucket, and run a
     # prefill step with no cached prefix (a first segment) on it. The
@@ -354,6 +359,7 @@ class NeuronConfig:
             mixed_chunk_buckets=config_dict.get("mixed_chunk_buckets"),
             mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
             mixed_shared_projections=config_dict.get("mixed_shared_projections", False),
+            mixed_decode_live_kv=config_dict.get("mixed_decode_live_kv", False),
             mixed_sequence_parallel=config_dict.get("mixed_sequence_parallel", False),
             prefill_first_segment_flash=config_dict.get(
                 "prefill_first_segment_flash", False
@@ -435,6 +441,16 @@ class NeuronConfig:
             raise TypeError(
                 "mixed_shared_projections must be a boolean, got "
                 f"{self.mixed_shared_projections!r}"
+            )
+        if not isinstance(self.mixed_decode_live_kv, bool):
+            raise TypeError(
+                "mixed_decode_live_kv must be a boolean, got "
+                f"{self.mixed_decode_live_kv!r}"
+            )
+        if self.mixed_decode_live_kv and not self.mixed_shared_projections:
+            raise ValueError(
+                "mixed_decode_live_kv needs mixed_shared_projections (the decode "
+                "rows then run the decode attention core on precomputed QKV)."
             )
         if self.mixed_shared_projections and not self.mixed_batching:
             raise ValueError(

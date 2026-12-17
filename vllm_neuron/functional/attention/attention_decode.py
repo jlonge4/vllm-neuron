@@ -255,6 +255,8 @@ def _torch_compatible_attention_block_tkg_kernel(
     adapter_ids: Tensor = None,
     # -- precomputed post-RoPE QKV rows (vendored kernel copy)
     QKV_in: Tensor = None,
+    # -- dynamic flash-attention early exit (vendored kernel copy)
+    max_context_len: Tensor = None,
 ):
     """
     Torch-friendly @nki.jit wrapper that reconstructs NKI-specific objects
@@ -292,6 +294,8 @@ def _torch_compatible_attention_block_tkg_kernel(
     if QKV_in is not None:
         _kernel = _nki_attention_block_tkg_qkv_in
         _qkv_in_kwargs = dict(QKV_in=QKV_in)
+        if max_context_len is not None:
+            _qkv_in_kwargs["max_context_len"] = max_context_len
     return _kernel(
         X=X,
         X_hidden_dim_actual=X_hidden_dim_actual,
@@ -1606,6 +1610,8 @@ def attention_decode(
     adapter_ids: Optional[Tensor] = None,
     # -- precomputed post-RoPE QKV rows
     qkv_in: Optional[Tensor] = None,
+    # -- dynamic flash-attention early exit (live KV)
+    max_context_len: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """
     Fused Attention Block for Token Generation (TKG).
@@ -1755,6 +1761,12 @@ def attention_decode(
                             only the shapes) and the vendored kernel copy runs.
                             Requires cos=None, sin=None, rmsnorm_X_enabled=False,
                             no LoRA, no DCP and no attention DP.
+        max_context_len:    Optional [1] int32 on device: the longest live
+                            context of the batch. The flash-attention loop then
+                            runs ceil(max_context_len / tile) tiles at runtime
+                            instead of the whole bucket, so only live KV is
+                            read. Requires pos_ids and qkv_in. The torch
+                            fallback ignores it (same result).
 
     Returns:
         - update_cache=True: ``output`` only — the K/V caches are written in
@@ -1881,6 +1893,12 @@ def attention_decode(
                 f"With pos_ids, attention_mask dim 3 must equal S_tkg "
                 f"({S_tkg_x}); got {tuple(attention_mask.shape)}"
             )
+
+    if max_context_len is not None and (pos_ids is None or qkv_in is None):
+        raise ValueError(
+            "max_context_len (live-KV early exit) needs pos_ids (in-kernel mask) "
+            "and qkv_in (the vendored kernel)"
+        )
 
     can_use_kernel = _can_use_attention_block_kernel(
         X=X,
@@ -2040,6 +2058,11 @@ def attention_decode(
                 **(
                     dict(QKV_in=qkv_in.reshape(-1, qkv_in.shape[-1]))
                     if qkv_in is not None
+                    else {}
+                ),
+                **(
+                    dict(max_context_len=max_context_len)
+                    if max_context_len is not None
                     else {}
                 ),
             )
