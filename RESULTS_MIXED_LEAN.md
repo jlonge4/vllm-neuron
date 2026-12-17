@@ -12,11 +12,16 @@ bench CPU share, with the share-busy gate.
 - **mixed C=4096** (branch `mixed-lean`): the policy picked by the calibrated step simulator for 8192/1024
   (`usmith vnsim`, tok/s within 4% of measured on every hc cell). Each step holds every running decode plus
   one prompt chunk of up to 4096 tokens; a prompt that arrives with no decodes running is prefilled whole.
-  Kernels: SP mixed step, flash attention over the cached prefix (Fix 2), fused decode RMSNorm (D5b).
-  40 graphs. KV cap fraction 0.42.
+  Kernels: SP mixed step, flash attention over the cached prefix (Fix 2), fused decode RMSNorm (D5b), and
+  the continuation chunk's K/V read back per KV block (e3fd754). 40 graphs. KV cap fraction 0.42.
+- **mixed C=4096, before readback fix**: the same arm before e3fd754 (chunk K/V read back per token).
+- **mixed C=4096 shared proj**: `mixed_shared_projections` (51d3106): one QKV projection, one K/V write and
+  one o_proj over all chunk and decode rows; the chunk's K/V go to prefix flash directly from the projection.
+- **mixed C=4096 live KV**: `mixed_decode_live_kv` on the split path (c78cc16): the decode rows mask from
+  their positions and the decode kernel's flash loop stops at the longest live context of the batch.
 - **mixed C=1024**: same code with 1024-token chunks (the 1024/512 pick). 44 graphs.
 
-Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-prompt logprob parity): **leak 62/62 and 63/63 valid probes bit-identical; GSM8K n=250 mixed C=1024 0.732 vs vanilla 0.740 (inside the 95% interval 0.686 to 0.794); long-prompt logprob parity not run yet**.
+Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-prompt logprob parity): **leak 62/62 and 63/63 valid probes bit-identical (mixed C=1024); GSM8K n=250 mixed C=1024 0.732 vs vanilla 0.740 (inside the 95% interval 0.686 to 0.794); long-prompt logprob parity pending (live KV arm)**.
 
 ## 8192 / 1024
 
@@ -24,19 +29,29 @@ Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-pro
 |---|---|---|---|---|---|---|---|
 | 8192/1024/c1 | vanilla (stock A) | 401.0 / 404.6 / 406.7 | 9.88 | 10.3 | 12.5 | 97.5 |  |
 | 8192/1024/c1 | stock + D5b | 392.7 / 397.9 / 402.8 | 9.29 | 9.6 | 29.5 | 103.5 | +6.2% |
-| 8192/1024/c1 | mixed C=4096 | 427.9 / 431.2 / 435.7 | 9.34 | 9.6 | 15.9 | 102.6 | +5.3% |
+| 8192/1024/c1 | mixed C=4096, before readback fix | 427.9 / 431.2 / 435.7 | 9.34 | 9.6 | 15.9 | 102.6 | +5.3% |
+| 8192/1024/c1 | mixed C=4096 | 436.9 / 459.1 / 715.5 | 16.93 | 49.3 | 826.6 | 88.2 | -9.5% |
+| 8192/1024/c1 | mixed C=4096 shared proj | 435.0 / 480.9 / 696.0 | 16.43 | 49.6 | 1211.8 | 88.4 | -9.3% |
 | 8192/1024/c4 | vanilla (stock A) | 961.6 / 1628.5 / 1650.8 | 14.81 | 14.1 | 1267.2 | 263.8 |  |
 | 8192/1024/c4 | stock + D5b | 935.1 / 1475.4 / 1484.8 | 13.95 | 13.3 | 1101.2 | 279.2 | +5.8% |
-| 8192/1024/c4 | mixed C=4096 | 1953.6 / 2584.5 / 2747.1 | 15.20 | 13.1 | 667.3 | 249.2 | -5.5% |
+| 8192/1024/c4 | mixed C=4096, before readback fix | 1953.6 / 2584.5 / 2747.1 | 15.20 | 13.1 | 667.3 | 249.2 | -5.5% |
+| 8192/1024/c4 | mixed C=4096 | 1314.1 / 1988.7 / 1992.6 | 13.94 | 13.7 | 246.2 | 272.9 | +3.5% |
+| 8192/1024/c4 | mixed C=4096 shared proj | 1480.7 / 2205.4 / 2207.1 | 14.13 | 13.2 | 276.4 | 268.4 | +1.7% |
 | 8192/1024/c8 | vanilla (stock A) | 1770.6 / 3184.6 / 3245.5 | 22.50 | 20.2 | 2887.3 | 349.1 |  |
 | 8192/1024/c8 | stock + D5b | 1671.8 / 2961.0 / 3011.2 | 20.00 | 17.9 | 2646.8 | 392.2 | +12.3% |
-| 8192/1024/c8 | mixed C=4096 | 2386.0 / 2592.5 / 5921.9 | 23.01 | 194.1 | 667.5 | 335.1 | -4.0% |
+| 8192/1024/c8 | mixed C=4096, before readback fix | 2386.0 / 2592.5 / 5921.9 | 23.01 | 194.1 | 667.5 | 335.1 | -4.0% |
+| 8192/1024/c8 | mixed C=4096 | 1115.6 / 1331.9 / 3241.3 | 20.10 | 196.1 | 246.4 | 387.6 | +11.0% |
+| 8192/1024/c8 | mixed C=4096 shared proj | 1273.5 / 1530.9 / 3675.6 | 20.57 | 247.6 | 265.8 | 377.7 | +8.2% |
 | 8192/1024/c16 | vanilla (stock A) | 3356.1 / 6042.8 / 6480.1 | 25.64 | 20.5 | 6145.9 | 607.1 |  |
 | 8192/1024/c16 | stock + D5b | 3174.7 / 5622.6 / 6024.1 | 23.99 | 19.4 | 5680.5 | 647.1 | +6.6% |
-| 8192/1024/c16 | mixed C=4096 | 2453.7 / 7967.8 / 13009.0 | 30.41 | 675.1 | 680.9 | 498.7 | -17.8% |
+| 8192/1024/c16 | mixed C=4096, before readback fix | 2453.7 / 7967.8 / 13009.0 | 30.41 | 675.1 | 680.9 | 498.7 | -17.8% |
+| 8192/1024/c16 | mixed C=4096 | 1182.5 / 4268.7 / 6901.9 | 24.53 | 249.9 | 278.6 | 626.1 | +3.1% |
+| 8192/1024/c16 | mixed C=4096 shared proj | 1243.9 / 4863.0 / 7659.2 | 25.06 | 255.3 | 265.3 | 613.7 | +1.1% |
 | 8192/1024/c32 | vanilla (stock A) | 6672.1 / 11855.8 / 13085.2 | 41.38 | 30.8 | 12783.8 | 747.0 |  |
 | 8192/1024/c32 | stock + D5b | 6182.4 / 10952.4 / 12069.5 | 39.18 | 31.9 | 11795.8 | 789.0 | +5.6% |
-| 8192/1024/c32 | mixed C=4096 | 1781.2 / 22181.8 / 27216.7 | 53.26 | 678.3 | 681.2 | 578.6 | -22.5% |
+| 8192/1024/c32 | mixed C=4096, before readback fix | 1781.2 / 22181.8 / 27216.7 | 53.26 | 678.3 | 681.2 | 578.6 | -22.5% |
+| 8192/1024/c32 | mixed C=4096 | 933.8 / 11729.0 / 14353.9 | 40.80 | 253.6 | 258.4 | 757.6 | +1.4% |
+| 8192/1024/c32 | mixed C=4096 shared proj | 993.9 / 12780.5 / 15582.9 | 41.70 | 257.7 | 266.7 | 739.1 | -1.1% |
 
 ## 1024 / 512
 
@@ -57,15 +72,25 @@ Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-pro
 
 ## Readings
 
-- 1024/512: mixed C=1024 beats vanilla by 7 to 15% tok/s and cuts max ITL from 0.8 to 2.1 s to 62 ms. Against
-  stock + D5b (same decode kernels, no mixing) it is +3.0% at c16, -1.4% at c32, +6.5% at c64, +7.1% at c128,
-  so most of the c16/c32 tok/s gain is D5b; the ITL tail gain is all mixing.
-- 8192/1024: D5b alone gives +6 to +12%. Mixed C=4096 loses tok/s at c >= 4 (c32: 579 vs 747). It cuts
-  TTFT p50 at c16/c32 and max ITL from 6 to 13 s to about 680 ms.
-- Why C=4096 loses (2-layer vs 4-layer TTFT slopes, ms per layer): prefill-only 4096 6.2; mixed first chunk
-  C=4096 at B=8 6.95, at B=31 7.35 (decode rows add about 37 ms per step at 32 layers); mixed continuation
-  chunk (C=4096 after a 4096 prefix, Fix 2 prefix flash) about 27. The continuation's prefix attention is
-  about 50x its FLOP time; that is the first fix. The decode-row cost (usmith issue 40) is second.
-- The mixed step is one NEFF per (chunk, decode rows, context, prior), but its chunk and decode-row
-  attention run as two kernels in sequence with separate QKV / o_proj weight reads. A single varlen
-  attention pass over chunk and decode rows is the planned kernel work.
+- 8192/1024, mixed C=4096 vs vanilla: +3.4% (c4), +11.0% (c8), +3.1% (c16), +1.4% (c32) tok/s. TTFT p50
+  at c32 934 ms vs 6672 ms; max ITL about 250 ms vs 1.3 to 12.8 s. Against stock + D5b (same decode kernel,
+  no mixing) it is -2.3%, -1.2%, -3.2%, -4.0%: the throughput gain over vanilla is the D5b kernel, and
+  mixing pays for itself while removing the prefill stalls.
+- 8192/1024/c1 has no mixed step (one request in flight). The c1 cells of the fixed m4k and m4ks arms ran
+  while other servers compiled on the same host: TPOT p50 is 9.3 ms (as stock + D5b) but p90 is about
+  17 ms, and the same arm before the fix measured 102.6 tok/s on a quiet host. A quiet-host rerun is pending.
+- Readback fix (e3fd754): per-layer cost of a continuation chunk (C=4096 after a 4096 prior), from 2-layer
+  vs 4-layer TTFT slopes, fell from about 27 ms to 6.6 ms, the cost of a first chunk. c32 went from 578.6 to
+  757.6 tok/s.
+- Remaining cost: the decode rows add about 1 ms per layer to a 7 ms chunk step, about one decode step's
+  time, because their attention runs after the chunk attention instead of during it (usmith issue 40). A
+  fused chunk + decode-row attention kernel is the next kernel work.
+- Shared projections cost 2 to 3% tok/s against the split path: the decode rows lose the fused decode
+  kernel (its QKV projection and K/V write) for the decode attention core on precomputed QKV, and the probe
+  slopes show the shared step 2 to 5 ms per layer slower per chunk.
+- Live KV: the vendored decode kernel (attention_tkg_live.py) uses 512 to 2048-token flash tiles so its
+  dynamic early exit stops at the longest live context; nkilib's 8K tiles cannot at these buckets. On the
+  shared path it is 0.5 to 1 ms per layer faster than without at an 8100-token probe. At 8192/1024 every live
+  context is 8192 to 9216 tokens, so the bound on its gain is small.
+- 1024/512: mixed C=1024 beats vanilla by 7 to 15% tok/s and cuts max ITL from 0.8 to 2.1 s to 62 ms.
+  Against stock + D5b it is +3.0% (c16), -1.4% (c32), +6.5% (c64), +7.1% (c128).
