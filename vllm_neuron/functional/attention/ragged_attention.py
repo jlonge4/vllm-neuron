@@ -254,7 +254,7 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
         yield
 
 
-KT_MAX = 24  # 128-key tiles per chunk fold at most (fp32 scores fit 12 KB of PSUM)
+KT_MAX = 8  # 128-key tiles per chunk fold at most (4 KB fp32 scores: two heads in PSUM at once)
 
 
 def _chunk_kv_steps(w0, nfolds, NBF, k_blk, v_blk, kvblk, D, out):
