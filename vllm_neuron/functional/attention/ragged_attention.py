@@ -650,3 +650,177 @@ def build_tables(
         n_chunk_tiles=len(ckv), chunk_heads=g, chunk_folds=chunk_folds, chunk_nbf=chunk_nbf, chunk_prior=prior_bucket, chunk_len=C,
         n_dec_tiles=n_dec_tiles, dec_groups=dec_groups, dec_folds=dec_folds, dec_nbf=dec_nbf,
     )
+
+
+def _fold_shape(nblocks):
+    """Fewest folds of at most ``MAX_NBF`` blocks; fold size a multiple of 16."""
+    nf = max(1, -(-nblocks // MAX_NBF))
+    return nf, -(-(-(-nblocks // nf)) // 16) * 16
+
+
+def build_tables_torch(C, prior_bucket, cached_seq_len, chunk_block_table, dec_positions, dec_block_tables, nh, nkv,
+                       block_size, num_blocks, dec_groups=32):
+    """Work tables of ``ragged_attention_kernel`` built from step tensors (traceable).
+
+    Same layout as ``build_tables``. Static: ``C``, ``prior_bucket``, the head
+    counts, the table widths and ``B``. Runtime: the prior ``cached_seq_len``
+    (at most ``prior_bucket``), the block tables and the decode positions.
+    Decode folds cover the decode table width; keys past a row's position are
+    masked by position, and block ids are clamped into the cache.
+
+    Returns:
+        ``(tensors, ints)``: the six table tensors in kernel order and the
+        kernel's static int arguments.
+    """
+    import torch
+
+    dev = dec_positions.device if dec_positions is not None else chunk_block_table.device
+    g = nh // nkv
+    B = 0 if dec_positions is None else int(dec_positions.shape[0])
+    spare = (C + B) * nh
+    big = float(1 << 24)
+    i32, f32 = torch.int32, torch.float32
+
+    def ids(bt_row, nb, kvh):
+        # bt_row [W] -> [nb] ids block * Nkv + kv_head, index clamped to the width.
+        idx = torch.arange(nb, device=dev).clamp(max=bt_row.shape[-1] - 1)
+        return bt_row[..., idx].to(torch.int64).clamp(0, num_blocks - 1) * nkv + kvh
+
+    # Chunk tiles (kv head, q block): positions of the 128 rows, for each of the g heads.
+    nqb = -(-C // P_ROWS) if C else 0
+    chunk_folds, chunk_nbf = _fold_shape(-(-(prior_bucket + C) // block_size))
+    if C:
+        t = torch.arange(nqb * P_ROWS, device=dev)
+        p = cached_seq_len.reshape(-1)[0].to(f32)
+        pos_t = torch.where(t < C, p + t.to(f32), torch.full_like(t, big, dtype=f32))
+        chunk_qpos = pos_t.view(1, nqb, 1, P_ROWS).expand(nkv, nqb, g, P_ROWS).reshape(-1, 1).contiguous()
+        bt = chunk_block_table.reshape(-1)
+        per_kvh = torch.stack([ids(bt, chunk_folds * chunk_nbf, h) for h in range(nkv)])  # [nkv, nb]
+        # Tile rows [nbf, nfolds]: row b, column fo is block fo * nbf + b.
+        per_kvh = per_kvh.view(nkv, chunk_folds, chunk_nbf).transpose(1, 2)
+        chunk_kvrows = per_kvh.unsqueeze(1).expand(nkv, nqb, chunk_nbf, chunk_folds).reshape(-1, chunk_folds).to(i32)
+        n_chunk_tiles = nkv * nqb
+    else:
+        chunk_qpos = torch.full((1, 1), big, dtype=f32, device=dev)
+        chunk_kvrows = torch.zeros((chunk_nbf, chunk_folds), dtype=i32, device=dev)
+        n_chunk_tiles = 0
+    chunk_qrows = torch.zeros((1, 1), dtype=i32, device=dev)  # chunk rows are static in the kernel
+
+    # Decode tiles: dec_groups items (decode row b, kv head) of r = 128 / dec_groups rows.
+    r = P_ROWS // dec_groups
+    assert r >= g and r % g == 0, "a decode group holds the q heads of one kv head"
+    n_items = B * nkv
+    n_dec_tiles = -(-n_items // dec_groups)
+    if B:
+        dec_folds, dec_nbf = _fold_shape(int(dec_block_tables.shape[-1]))
+        n_slots = n_dec_tiles * dec_groups
+        rows = np.full((n_slots, r), spare, np.int64)
+        for i in range(n_items):
+            b, kvh = divmod(i, nkv)
+            rows[i, :g] = (C + b) * nh + kvh * g + np.arange(g)
+        dec_qrows = torch.tensor(rows.reshape(-1, 1), dtype=i32, device=dev)
+        live = torch.tensor(np.arange(n_slots) < n_items, device=dev)
+        item_b = torch.tensor(np.minimum(np.arange(n_slots), n_items - 1) // nkv, device=dev)
+        item_h = torch.tensor(np.minimum(np.arange(n_slots), n_items - 1) % nkv, device=dev)
+        rowmask = torch.tensor(np.arange(r) < g, device=dev)
+        pos_item = dec_positions.reshape(-1).to(f32)[item_b]
+        dp = torch.where(live.view(-1, 1) & rowmask.view(1, -1), pos_item.view(-1, 1), torch.full((1, 1), big, device=dev))
+        dec_qpos = dp.reshape(-1, 1).to(f32).contiguous()
+        nb = dec_folds * dec_nbf
+        idx = torch.arange(nb, device=dev).clamp(max=dec_block_tables.shape[-1] - 1)
+        blk = dec_block_tables[item_b][:, idx].to(torch.int64).clamp(0, num_blocks - 1)  # [n_slots, nb]
+        kvr = blk * nkv + item_h.view(-1, 1)  # pad items repeat the last item (rows spare, masked)
+        # Tile [nbf, G * nfolds]: row j, column g * nfolds + fo is block fo * nbf + j of group g.
+        kvr = kvr.view(n_dec_tiles, dec_groups, dec_folds, dec_nbf).permute(0, 3, 1, 2)
+        dec_kvrows = kvr.reshape(-1, dec_groups * dec_folds).to(i32).contiguous()
+    else:
+        dec_folds, dec_nbf = 1, 16
+        dec_qrows = torch.full((1, 1), spare, dtype=i32, device=dev)
+        dec_qpos = torch.full((1, 1), big, dtype=f32, device=dev)
+        dec_kvrows = torch.zeros((dec_nbf, dec_groups * dec_folds), dtype=i32, device=dev)
+    ints = dict(
+        n_chunk_tiles=n_chunk_tiles, chunk_heads=g, chunk_folds=chunk_folds, chunk_nbf=chunk_nbf,
+        chunk_prior=prior_bucket, chunk_len=C, n_dec_tiles=n_dec_tiles, dec_groups=dec_groups,
+        dec_folds=dec_folds, dec_nbf=dec_nbf,
+    )
+    return (chunk_qrows, chunk_qpos, chunk_kvrows, dec_qrows, dec_qpos, dec_kvrows), ints
+
+
+def ragged_attention_reference(q, k_cache, v_cache, C, cached_seq_len, chunk_block_table, dec_positions,
+                               dec_block_tables, nh, nkv, scale):
+    """Torch reference of ``ragged_attention`` (CPU path): ``[T, nh * D]`` from ``q [T, nh * D]``."""
+    import torch
+
+    T = q.shape[0]
+    D = k_cache.shape[-1]
+    bs = k_cache.shape[2]
+    g = nh // nkv
+    qh = q.view(T, nh, D).float() * scale
+    out = torch.zeros(T, nh, D, dtype=torch.float32, device=q.device)
+
+    def attend(qrows, bt, n_keys, row_pos):
+        # qrows [n, nh, D]; keys 0..n_keys-1 of table bt; row i sees keys <= row_pos[i].
+        t = torch.arange(n_keys, device=q.device)
+        blk = bt.reshape(-1)[t // bs].long()
+        k = k_cache[blk, :, t % bs].float()  # [n_keys, nkv, D]
+        v = v_cache[blk, :, t % bs].float()
+        k = k.repeat_interleave(g, dim=1)
+        v = v.repeat_interleave(g, dim=1)
+        s = torch.einsum("nhd,khd->hnk", qrows, k)
+        s = s.masked_fill(t.view(1, 1, -1) > row_pos.view(1, -1, 1), float("-inf"))
+        return torch.einsum("hnk,khd->nhd", s.softmax(-1), v)
+
+    if C:
+        p = int(cached_seq_len.reshape(-1)[0])
+        pos = p + torch.arange(C, device=q.device)
+        out[:C] = attend(qh[:C], chunk_block_table, p + C, pos)
+    for b in range(T - C):
+        pb = int(dec_positions.reshape(-1)[b])
+        out[C + b : C + b + 1] = attend(qh[C + b : C + b + 1], dec_block_tables[b], pb + 1, torch.tensor([pb], device=q.device))
+    return out.reshape(T, nh * D).to(q.dtype)
+
+
+_ragged_wrapped = None
+
+
+def ragged_attention(q, k_cache, v_cache, C, prior_bucket, cached_seq_len, chunk_block_table, dec_positions,
+                     dec_block_tables, nh, nkv, scale):
+    """Attention of every row of a mixed step in one ragged kernel.
+
+    Args:
+        q: ``[C + B, nh * D]`` queries (RoPE applied, not scaled): the chunk
+            rows, then one row per decode sequence.
+        k_cache, v_cache: ``[num_blocks, nkv, block_size, D]`` paged caches,
+            already holding every row's K/V.
+        C: Chunk rows (static; 0 for none). ``prior_bucket``: static upper
+            bound of the chunk's prior. ``cached_seq_len``: runtime prior.
+        chunk_block_table: ``[1, W]`` block table of the chunk's sequence.
+        dec_positions: ``[B]`` decode positions; ``dec_block_tables``: ``[B, W_dec]``.
+        nh, nkv: q and kv heads per rank. ``scale``: softmax scale.
+
+    Returns:
+        ``[C + B, nh * D]`` attention output.
+    """
+    import torch
+    from vllm_neuron.utils.neuron_utils import can_run_kernel
+
+    if not can_run_kernel(q):
+        return ragged_attention_reference(
+            q, k_cache, v_cache, C, cached_seq_len, chunk_block_table, dec_positions, dec_block_tables, nh, nkv, scale
+        )
+    global _ragged_wrapped
+    if _ragged_wrapped is None:
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        _ragged_wrapped = wrap_nki(ragged_attention_kernel)
+    from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+    T = q.shape[0]
+    D = k_cache.shape[-1]
+    tables, ints = build_tables_torch(
+        C, prior_bucket, cached_seq_len, chunk_block_table, dec_positions if T > C else None, dec_block_tables,
+        nh, nkv, k_cache.shape[2], k_cache.shape[0],
+    )
+    q_flat = torch.cat([(q * scale).to(q.dtype).reshape(T * nh, D), q.new_zeros(1, D)])
+    out = _ragged_wrapped[get_logical_nc_config()](q_flat, k_cache, v_cache, *tables, **ints)
+    return out[: T * nh].reshape(T, nh * D)

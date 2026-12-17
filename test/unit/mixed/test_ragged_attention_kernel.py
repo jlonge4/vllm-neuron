@@ -122,3 +122,37 @@ def test_ragged_attention_simulated(C, prior, B, ctx, bucket, monkeypatch):
         assert rel(out[:C], ref[:C]) < 1e-2, rel(out[:C], ref[:C])
     for b in range(B):
         assert rel(out[C + b], ref[C + b]) < 1e-2, (b, rel(out[C + b], ref[C + b]))
+
+
+# Device-side tables (torch, traceable) driving the kernel, against the numpy
+# reference and the torch CPU reference (C, prior, B, ctx, bucket).
+TORCH_CASES = [(128, 0, 4, 256, 0), (300, 5, 7, 700, 1024), (1, 1000, 33, 2048, 1024), (256, 1056, 32, 2048, 1056), (0, 0, 3, 31, 0)]
+
+
+@pytest.mark.parametrize("C,prior,B,ctx,bucket", TORCH_CASES)
+def test_ragged_attention_torch_tables(C, prior, B, ctx, bucket, monkeypatch):
+    import torch
+
+    from vllm_neuron.functional.attention.ragged_attention import build_tables_torch, ragged_attention_reference
+
+    monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
+    kc, vc, cbt, dbt, pos, q = _case(C, prior, B, ctx, seed=7 + C + B)
+    if not C:
+        cbt = np.zeros(1, np.int32)
+    tabs, ints = build_tables_torch(
+        C, bucket, torch.tensor([[prior]], dtype=torch.int32), torch.tensor(cbt).view(1, -1),
+        torch.tensor(pos) if B else None, torch.tensor(dbt), NH, NKV, BS, kc.shape[0],
+    )
+    q_flat = np.concatenate([q.reshape(-1, D), np.zeros((1, D), q.dtype)])
+    out = nki.simulate(ragged_attention_kernel)(q_flat, kc, vc, *[x.numpy() for x in tabs], **ints)
+    out = np.asarray(out).astype(np.float32)[:-1].reshape(C + B, NH, D)
+    ref = _reference(C, prior, kc, vc, cbt, dbt, pos, q)
+    rel = lambda a, b: float(np.linalg.norm(a - b) / np.linalg.norm(b))
+    assert np.isfinite(out).all()
+    assert rel(out, ref) < 1e-2, rel(out, ref)
+    tq = torch.tensor(q.astype(np.float32)).reshape(C + B, NH * D)
+    tref = ragged_attention_reference(
+        tq, torch.tensor(kc.astype(np.float32)), torch.tensor(vc.astype(np.float32)), C,
+        torch.tensor([[prior]]), torch.tensor(cbt).view(1, -1), torch.tensor(pos), torch.tensor(dbt), NH, NKV, 1.0,
+    ).reshape(C + B, NH, D).numpy()
+    assert rel(tref, ref) < 1e-3, rel(tref, ref)
