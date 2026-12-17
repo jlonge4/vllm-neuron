@@ -114,3 +114,16 @@ def test_runtime_prior_chunk_rollout():
         )
         errs.append(_rel(out, _dense(q, kc, vc, bt, start)))
     assert max(errs) < 2e-2, errs
+
+
+def test_paged_token_rows_address_the_cache_rows():
+    from vllm_neuron.functional.attention.runtime_prior import paged_token_rows
+
+    q, kc, vc, bt, _ = _setup(64, 128, seed=4)
+    rows = paged_token_rows(bt, NKV, BS)
+    assert rows.shape == (bt.shape[1] * BS, 1) and rows.dtype == torch.int32
+    flat = vc.reshape(-1, D)  # rows of [num_blocks * Nkv * block_size, D]
+    for t in (0, 31, 32, 100, 4000):
+        for h in range(NKV):
+            blk = int(bt[0, t // BS])
+            assert torch.equal(flat[int(rows[t, 0]) + h * BS], vc[blk, h, t % BS])

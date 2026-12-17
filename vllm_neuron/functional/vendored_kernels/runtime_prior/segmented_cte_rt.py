@@ -159,6 +159,7 @@ def load_kv_cache(
     allocator: ModularAllocator,
     k_pre_transposed: bool = False,
     fp8_packed: bool = False,
+    token_rows: nl.NkiTensor | None = None,
 ):
     """
     Load KV cache from block tables to SBUF for a single KV head.
@@ -181,6 +182,9 @@ def load_kv_cache(
             (head_dim, block_size) per block, so no transpose is needed during loading.
         fp8_packed: If True, K cache uses packed FP8 layout where 2 consecutive
             sequence positions are packed into one bf16-width element for dma_transpose.
+        token_rows: (runtime_prior) Optional HBM int32 (num_tokens, 1), the cache
+            row of every token of sequence 0. With it a bf16 V cache with blocks
+            smaller than a V tile loads one gather per V tile.
     """
     num_kv_head = v_cache.shape[1]
     block_size = v_cache.shape[2]
@@ -629,6 +633,48 @@ def load_kv_cache(
             num_blocks_per_v_tile = V_TILE_SIZE // block_size
             chunk_num_v_tiles = chunk_num_blocks // num_blocks_per_v_tile
             chunk_v_tile_start = chunk_start // num_blocks_per_v_tile
+
+            if token_rows is not None and not v_needs_cast and chunk_num_v_tiles > 0:
+                # runtime_prior: one row gather per V tile instead of one DMA per
+                # block. token_rows[t] is the cache row of token t of the
+                # sequence, (block_table[t // block_size] * num_kv_head) *
+                # block_size + t % block_size (built by the caller), so partition p
+                # of the tile reads row token_rows[t0 + p] + h_i * block_size of
+                # the cache viewed as rows of head_dim.
+                v_rows_flat = v_cache.reshape((v_cache.shape[0] * num_kv_head * block_size, head_dim))
+                chunk_tok_offset = allocator.alloc_sbuf_tensor(shape=(1, 1), dtype=nl.int32)
+                nisa.tensor_scalar(
+                    dst=chunk_tok_offset, data=chunk_block_table_offset, op0=nl.multiply, operand0=block_size
+                )
+                tile_row = allocator.alloc_sbuf_tensor(
+                    shape=(V_TILE_SIZE, 1),
+                    dtype=nl.int32,
+                    block_dim=[chunk_num_v_tiles],
+                    num_free_tiles=[min(chunk_num_v_tiles, 4)],
+                )
+                for v_tile_idx in range(chunk_num_v_tiles):
+                    nisa.dma_copy(
+                        dst=tile_row[v_tile_idx],
+                        src=token_rows.ap(
+                            pattern=[[1, V_TILE_SIZE], [1, 1]],
+                            offset=v_tile_idx * V_TILE_SIZE,
+                            scalar_offset=chunk_tok_offset,
+                            indirect_dim=0,
+                        ),
+                        oob_mode=nisa.oob_mode.skip,
+                    )
+                    for d_idx in range(num_d_tiles_v):
+                        nisa.dma_copy(
+                            dst=v_sbuf[chunk_v_tile_start + v_tile_idx][d_idx],
+                            src=v_rows_flat.ap(
+                                pattern=[[head_dim, V_TILE_SIZE], [1, d_tile_size_v]],
+                                offset=h_i * block_size * head_dim + d_idx * d_tile_size_v,
+                                vector_offset=tile_row[v_tile_idx],
+                                indirect_dim=0,
+                            ),
+                            oob_mode=nisa.oob_mode.skip,
+                        )
+                chunk_num_v_tiles = 0  # loaded above; skip the per-block loop
 
             for v_tile_idx in range(chunk_num_v_tiles):
                 for blk_in_tile in range(num_blocks_per_v_tile):
@@ -1353,6 +1399,7 @@ def attention_segmented_cte(
     kvp_prior_load_blocks: int = 0,
     kvp_prior_fully_visible: bool = False,
     allow_vector_exp: bool = True,
+    token_rows: nl.NkiTensor | None = None,
 ):
     """
     Segmented attention computation with block-based KV cache and prefix caching.
@@ -1517,6 +1564,11 @@ def attention_segmented_cte(
         prior_tokens=640:  prior_last_segment_tokens=128, iterations=2 (prior_seg_size=512)
         prior_tokens=1024: prior_last_segment_tokens=512, iterations=2 (prior_seg_size=512)
     """
+
+    # runtime_prior: every KV load takes the caller's token rows (see load_kv_cache).
+    def _load_kv(*args, **kwargs):
+        return load_kv_cache(*args, token_rows=token_rows, **kwargs)
+
     # Extract dimensions
     if tp_q:
         bs_q, seqlen_q, d = q.shape
@@ -1844,7 +1896,7 @@ def attention_segmented_cte(
             num_v_tiles_per_seg=num_v_tiles_per_seg,
             prior_tokens_sbuf=prior_tokens_sbuf,
             tp_q=tp_q,
-            load_kv_cache_fn=load_kv_cache,
+            load_kv_cache_fn=_load_kv,
             attention_cte_fn=_attention_cte,
             sink_list=sink_list,
             k_pre_transposed=k_pre_transposed,
@@ -2204,7 +2256,7 @@ def attention_segmented_cte(
             h_i=rem_h_i,
             tp_q=tp_q,
             tp_out=tp_out,
-            load_kv_cache_fn=load_kv_cache,
+            load_kv_cache_fn=_load_kv,
             attention_cte_fn=_attention_cte,
             sink=sink[last_batch : last_batch + 1] if sink is not None else None,
             k_pre_transposed=k_pre_transposed,

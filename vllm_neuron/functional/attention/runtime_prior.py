@@ -47,6 +47,27 @@ def _kernel():
     return _wrapped
 
 
+def paged_token_rows(block_table: Tensor, num_kv_heads: int, block_size: int) -> Tensor:
+    """The cache row of every token position of one sequence, for the kernel's V gather.
+
+    Row ``(block_table[t // block_size] * num_kv_heads) * block_size +
+    t % block_size`` of the cache viewed as ``[num_blocks * Nkv * block_size, D]``
+    rows (head 0; the kernel adds its KV head).
+
+    Args:
+        block_table: ``[1, W]`` block table.
+        num_kv_heads: KV heads per rank.
+        block_size: KV block size.
+
+    Returns:
+        ``[W * block_size, 1]`` int32.
+    """
+    bt = block_table.reshape(-1).to(torch.int32)
+    per_block = bt * (num_kv_heads * block_size)
+    lane = torch.arange(block_size, dtype=torch.int32, device=bt.device)
+    return (per_block.view(-1, 1) + lane.view(1, -1)).reshape(-1, 1)
+
+
 def runtime_prior_kernel_usable(q: Tensor, segment: int, block_size: int) -> bool:
     """Whether the runtime-prior kernel can take this call.
 
@@ -168,6 +189,7 @@ def runtime_prior_attention(
     if scale is None:
         scale = 1.0 / d**0.5
     return _kernel()[get_logical_nc_config()](
+        token_rows=paged_token_rows(block_table, k_cache.shape[1], k_cache.shape[2]),
         q=q * scale,
         k_cache=k_cache,
         v_cache=v_cache,
