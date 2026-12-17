@@ -127,3 +127,16 @@ def test_paged_token_rows_address_the_cache_rows():
         for h in range(NKV):
             blk = int(bt[0, t // BS])
             assert torch.equal(flat[int(rows[t, 0]) + h * BS], vc[blk, h, t % BS])
+
+
+def test_kernel_wrapped_at_import():
+    """The kernel wrapper exists before any graph is traced.
+
+    A wrapper built on the first call changes a module global after the stock
+    prefill graphs were traced with a guard on it, and the stock segmented
+    prefill graph then fails its guard at serving time.
+    """
+    from vllm_neuron.functional.attention import runtime_prior
+
+    assert runtime_prior._wrapped is not None
+    assert runtime_prior._kernel() is runtime_prior._wrapped

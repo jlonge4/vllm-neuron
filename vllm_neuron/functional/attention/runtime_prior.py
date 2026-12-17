@@ -21,29 +21,29 @@ from typing import Optional
 
 import nki
 import torch
+from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from torch import Tensor
 
 from vllm_neuron.functional.attention.attention_segmented_cte import (
     segmented_kernel_allowed,
     segmented_kernel_supported,
 )
+from vllm_neuron.functional.vendored_kernels.runtime_prior import (
+    attention_runtime_prior_cte,
+)
 from vllm_neuron.utils.bucket_utils import segmented_prefill_supports_q_len
 from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 
-_wrapped = None
+# Wrapped once at import, like attention_segmented_cte. A wrapper built on the
+# first call puts a guard on this module global into every graph traced before
+# that call (for example the stock prefill graphs, which warm up before the
+# mixed graphs). The global then changes, and the stock segmented prefill graph
+# no longer matches at serving time: torch.compile refuses the recompile.
+_wrapped = wrap_nki(nki.jit()(attention_runtime_prior_cte))
 
 
 def _kernel():
-    global _wrapped
-    if _wrapped is None:
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-        from vllm_neuron.functional.vendored_kernels.runtime_prior import (
-            attention_runtime_prior_cte,
-        )
-
-        _wrapped = wrap_nki(nki.jit()(attention_runtime_prior_cte))
     return _wrapped
 
 
