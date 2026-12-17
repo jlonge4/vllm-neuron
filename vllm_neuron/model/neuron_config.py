@@ -237,8 +237,7 @@ class NeuronConfig:
     # rank on all C + B rows with one all-reduce per block.
     mixed_sequence_parallel: bool = False
     mixed_shared_projections: bool = False
-    # With mixed_shared_projections, the decode rows of a mixed step read only
-    # live KV: the decode kernel builds its causal mask from the positions and
+    # The decode rows of a mixed step read only live KV (split or shared path): the decode kernel builds its causal mask from the positions and
     # stops its flash-attention loop at the longest live context of the batch
     # (a runtime trip count), instead of reading the whole context bucket.
     mixed_decode_live_kv: bool = False
@@ -447,10 +446,10 @@ class NeuronConfig:
                 "mixed_decode_live_kv must be a boolean, got "
                 f"{self.mixed_decode_live_kv!r}"
             )
-        if self.mixed_decode_live_kv and not self.mixed_shared_projections:
+        if self.mixed_decode_live_kv and not self.mixed_batching:
             raise ValueError(
-                "mixed_decode_live_kv needs mixed_shared_projections (the decode "
-                "rows then run the decode attention core on precomputed QKV)."
+                "mixed_decode_live_kv is set but mixed_batching is off. Set "
+                "mixed_batching to true, or remove mixed_decode_live_kv."
             )
         if self.mixed_shared_projections and not self.mixed_batching:
             raise ValueError(

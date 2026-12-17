@@ -744,6 +744,7 @@ class LlamaAttention(nn.Module):
             (cos[num_chunk_tokens:], sin[num_chunk_tokens:]),
             meta["mixed_decode"],
             reduce_output=False,
+            live_kv=self.mixed_decode_live_kv,
         )
         chunk_out = self.forward_prefill(
             hidden_states[:num_chunk_tokens],
@@ -1296,6 +1297,7 @@ class LlamaAttention(nn.Module):
         reduce_output: bool = True,
         ln_w: torch.Tensor | None = None,
         eps: float | None = None,
+        live_kv: bool = False,
     ):
         """Decode: fused megakernel for single-token generation.
 
@@ -1389,8 +1391,22 @@ class LlamaAttention(nn.Module):
         pos_ids = positions.view(1, B_local * S_decode)
         # Layer-invariant here too: mask_q_heads/local_filled/dcp_active_mask are
         # __init__ constants + per-request positions. Cache/reuse (see key def).
-        attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
-        if attention_mask is None:
+        live_kw = {}
+        if live_kv and not dcp_decode_active:
+            # Live KV: in-kernel mask from the positions, and the flash-attention
+            # loop runs to the longest live context of the batch only.
+            pos_rows = positions.view(B_local, S_decode)
+            live_kw = dict(
+                pos_ids=pos_rows.to(torch.float32),
+                max_context_len=(pos_rows.max() + S_decode)
+                .clamp(max=S_ctx)
+                .to(torch.int32)
+                .reshape(1),
+            )
+            attention_mask = None
+        else:
+            attention_mask = attn_metadata.get(_DECODE_MASK_CACHE_KEY)
+        if attention_mask is None and not live_kw:
             attention_mask = NF.gen_attention_decode_mask(
                 pos_ids=pos_ids.to(torch.float32),
                 bs=B_local,
@@ -1467,6 +1483,7 @@ class LlamaAttention(nn.Module):
                 else None
             ),
             kv_needs_a2a=self.kv_needs_a2a,
+            **live_kw,
             # Per-slot LoRA weights. The kernel selects the slot of each token.
             lora_qkv_A=getattr(self, "lora_q_A", None),
             lora_k_A=getattr(self, "lora_k_A", None),

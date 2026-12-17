@@ -294,8 +294,10 @@ def _torch_compatible_attention_block_tkg_kernel(
     if QKV_in is not None:
         _kernel = _nki_attention_block_tkg_qkv_in
         _qkv_in_kwargs = dict(QKV_in=QKV_in)
-        if max_context_len is not None:
-            _qkv_in_kwargs["max_context_len"] = max_context_len
+    if max_context_len is not None:
+        # Live KV runs the vendored copy (small flash tiles, early exit).
+        _kernel = _nki_attention_block_tkg_qkv_in
+        _qkv_in_kwargs["max_context_len"] = max_context_len
     return _kernel(
         X=X,
         X_hidden_dim_actual=X_hidden_dim_actual,
@@ -1765,8 +1767,8 @@ def attention_decode(
                             context of the batch. The flash-attention loop then
                             runs ceil(max_context_len / tile) tiles at runtime
                             instead of the whole bucket, so only live KV is
-                            read. Requires pos_ids and qkv_in. The torch
-                            fallback ignores it (same result).
+                            read. Requires pos_ids; runs the vendored kernel.
+                            The torch fallback ignores it (same result).
 
     Returns:
         - update_cache=True: ``output`` only — the K/V caches are written in
@@ -1894,11 +1896,8 @@ def attention_decode(
                 f"({S_tkg_x}); got {tuple(attention_mask.shape)}"
             )
 
-    if max_context_len is not None and (pos_ids is None or qkv_in is None):
-        raise ValueError(
-            "max_context_len (live-KV early exit) needs pos_ids (in-kernel mask) "
-            "and qkv_in (the vendored kernel)"
-        )
+    if max_context_len is not None and pos_ids is None:
+        raise ValueError("max_context_len (live-KV early exit) needs pos_ids (in-kernel mask)")
 
     can_use_kernel = _can_use_attention_block_kernel(
         X=X,
