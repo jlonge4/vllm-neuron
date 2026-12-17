@@ -117,6 +117,12 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
     for fo in range(nfolds):
         # S > 1 only with G == 1: the one K^T fold serves every sub-tile.
         kT_shared = k_fold(0, fo) if G == 1 else None
+        # Causal bias of the fold, once: the sub-tiles of a tile share query
+        # positions (same tokens, different q heads).
+        qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=qrel, data=qp[0], op0=nl.subtract, operand0=float(fo * FK))
+        bias = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=bias, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
         p = []
         for s in range(S):
             s_ps = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.psum)
@@ -129,12 +135,8 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                         moving=kT2[0:D, c * SC : (c + 1) * SC],
                         accumulate=(g > 0),
                     )
-            qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=qrel, data=qp[s], op0=nl.subtract, operand0=float(fo * FK))
-            # Masked scores: the causal bias built in place, then the scores added.
             sm = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=sm, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
-            nisa.tensor_tensor(dst=sm, data1=s_ps, data2=sm, op=nl.add)
+            nisa.tensor_tensor(dst=sm, data1=s_ps, data2=bias, op=nl.add)
             nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, fo : fo + 1], op=nl.maximum, data=sm, axis=(1,))
             negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, fo : fo + 1], op0=nl.multiply, operand0=-1.0)
@@ -267,7 +269,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
