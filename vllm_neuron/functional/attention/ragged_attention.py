@@ -35,6 +35,17 @@ NEG = -30000.0
 MAX_NBF = 128  # KV blocks per fold at most (one block per partition)
 SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 P_ROWS = 128  # query rows per tile
+DEC_FOLD_KEYS = 3072  # keys per decode fold at most (fp32 scores fit 12 KB of PSUM, like KT_MAX)
+
+
+def dec_max_nbf(block_size):
+    """KV blocks per decode fold at most: a multiple of 16, at most ``MAX_NBF``.
+
+    A decode fold's [128, block_size * nbf] fp32 score tile must leave PSUM
+    banks free; a full 16 KB tile (4096 keys) makes the compiler share banks
+    between accumulation groups (NCC_ILMM003).
+    """
+    return max(16, min(MAX_NBF, DEC_FOLD_KEYS // block_size) // 16 * 16)
 
 
 def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos, vis):
@@ -596,9 +607,9 @@ def build_tables(
     spare = (C + B) * nh
     big = float(1 << 24)  # spare rows attend everything; their output is discarded
 
-    def fold_shape(nblocks):
-        # Fewest folds of at most 128 blocks; fold size a multiple of 16.
-        nf = max(1, -(-nblocks // MAX_NBF))
+    def fold_shape(nblocks, max_nbf=MAX_NBF):
+        # Fewest folds of at most max_nbf blocks; fold size a multiple of 16.
+        nf = max(1, -(-nblocks // max_nbf))
         return nf, -(-(-(-nblocks // nf)) // 16) * 16
 
     def kv_rows(bt_row, n, kvh, nfolds, nbf):
@@ -621,7 +632,7 @@ def build_tables(
             ckv.append(kv_rows(chunk_block_table, prior + C, kvh, chunk_folds, chunk_nbf))
     r = P_ROWS // dec_groups
     assert r >= g and r % g == 0, "a decode group holds the q heads of one kv head"
-    dec_folds, dec_nbf = fold_shape(-(-(int(max(dec_positions)) + 1) // block_size)) if B else (1, 16)
+    dec_folds, dec_nbf = fold_shape(-(-(int(max(dec_positions)) + 1) // block_size), dec_max_nbf(block_size)) if B else (1, 16)
     items = [(b, kvh) for b in range(B) for kvh in range(nkv)]
     n_dec_tiles = -(-len(items) // dec_groups)
     dq, dp, dkv = [], [], []
@@ -656,10 +667,10 @@ def build_tables(
     )
 
 
-def _fold_shape(nblocks):
-    """Fewest folds of at most ``MAX_NBF`` blocks; fold size a multiple of 16 (at least 16)."""
+def _fold_shape(nblocks, max_nbf=MAX_NBF):
+    """Fewest folds of at most ``max_nbf`` blocks; fold size a multiple of 16 (at least 16)."""
     nblocks = max(1, nblocks)
-    nf = max(1, -(-nblocks // MAX_NBF))
+    nf = max(1, -(-nblocks // max_nbf))
     return nf, -(-(-(-nblocks // nf)) // 16) * 16
 
 
@@ -717,7 +728,7 @@ def build_tables_torch(C, prior_bucket, cached_seq_len, chunk_block_table, dec_p
     n_items = B * nkv
     n_dec_tiles = -(-n_items // dec_groups)
     if B:
-        dec_folds, dec_nbf = _fold_shape(int(dec_block_tables.shape[-1]))
+        dec_folds, dec_nbf = _fold_shape(int(dec_block_tables.shape[-1]), dec_max_nbf(block_size))
         n_slots = n_dec_tiles * dec_groups
         rows = np.full((n_slots, r), spare, np.int64)
         for i in range(n_items):
