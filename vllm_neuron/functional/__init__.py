@@ -14,6 +14,7 @@ from .attention.qkv import qkv_proj
 from .attention.o_proj import o_proj
 from .attention.attention_cte import flash_attention
 from .attention.prefix_flash import prefix_flash_attention
+from .attention.ragged_attention import ragged_attention
 from .attention.attention_segmented_cte import (
     segmented_attention,
     segmented_attention_cp,
@@ -91,6 +92,7 @@ __all__ = [
     "embedding",
     "flash_attention",
     "prefix_flash_attention",
+    "ragged_attention",
     "gpt_oss_mega_decode",
     "gpt_oss_spec_mega_decode",
     "gen_attention_decode_mask",

@@ -121,9 +121,11 @@ class _Harness(torch.nn.Module):
         neuron_config = NeuronConfig(
             on_device_sampling_config=None,
             mixed_batching=variant not in ("split",),
-            mixed_shared_projections=variant in ("shared", "shared_sp", "live", "rows"),
+            mixed_shared_projections=variant
+            in ("shared", "shared_sp", "live", "rows", "ragged", "ragged_sp"),
             mixed_sequence_parallel=variant
-            in ("sp", "shared_sp", "live", "split_live", "rows", "split_rows"),
+            in ("sp", "shared_sp", "live", "split_live", "rows", "split_rows", "ragged_sp"),
+            mixed_ragged_attention=variant in ("ragged", "ragged_sp"),
             mixed_decode_live_kv=variant in ("live", "split_live"),
             decode_live_kv_rows=variant in ("rows", "split_rows"),
         )
@@ -301,7 +303,10 @@ def _run(executor, *args):
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize(
     "variant",
-    ["split", "shared", "sp", "shared_sp", "live", "split_live", "rows", "split_rows"],
+    [
+        "split", "shared", "sp", "shared_sp", "live", "split_live", "rows", "split_rows",
+        "ragged", "ragged_sp",
+    ],
 )
 @pytest.mark.parametrize("shape", ["chunk_and_decode", "chunk_only"])
 @pytest.mark.parametrize(
@@ -322,6 +327,8 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, s
 
     if not envs.VLLM_NEURON_CPU_MODE:
         pytest.skip("runs the CPU fallback paths (VLLM_NEURON_CPU_MODE=1)")
+    if variant.startswith("ragged") and case == "cached_prefix":
+        pytest.skip("mixed_ragged_attention takes its prior bucket from prefill_prefix_flash")
 
     torch.manual_seed(1)
     tokens_a = torch.randint(1, 512, (PROMPT_A,), dtype=torch.int32)

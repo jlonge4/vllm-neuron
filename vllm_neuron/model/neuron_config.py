@@ -241,6 +241,11 @@ class NeuronConfig:
     # stops its flash-attention loop at the longest live context of the batch
     # (a runtime trip count), instead of reading the whole context bucket.
     mixed_decode_live_kv: bool = False
+    # Mixed steps run the attention of all C + B rows in one ragged kernel
+    # (ragged_attention: chunk tiles and decode tiles in one loop) between the
+    # shared projections. Needs mixed_shared_projections; a chunk after a cached
+    # prefix needs prefill_prefix_flash (its static prior bucket).
+    mixed_ragged_attention: bool = False
     # With segmented prefill on, also compile a full-prefill graph
     # (kv_segment_size 0, flash attention) for each prefill bucket, and run a
     # prefill step with no cached prefix (a first segment) on it. The
@@ -388,6 +393,7 @@ class NeuronConfig:
             mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
             mixed_shared_projections=config_dict.get("mixed_shared_projections", False),
             mixed_decode_live_kv=config_dict.get("mixed_decode_live_kv", False),
+            mixed_ragged_attention=config_dict.get("mixed_ragged_attention", False),
             decode_pad_block_table=config_dict.get("decode_pad_block_table", False),
             decode_live_kv_rows=config_dict.get("decode_live_kv_rows", False),
             mixed_sequence_parallel=config_dict.get("mixed_sequence_parallel", False),
@@ -502,6 +508,16 @@ class NeuronConfig:
             raise TypeError(
                 "mixed_decode_live_kv must be a boolean, got "
                 f"{self.mixed_decode_live_kv!r}"
+            )
+        if not isinstance(self.mixed_ragged_attention, bool):
+            raise TypeError(
+                "mixed_ragged_attention must be a boolean, got "
+                f"{self.mixed_ragged_attention!r}"
+            )
+        if self.mixed_ragged_attention and not self.mixed_shared_projections:
+            raise ValueError(
+                "mixed_ragged_attention runs between the shared projections. Set "
+                "mixed_shared_projections to true, or remove mixed_ragged_attention."
             )
         if self.mixed_decode_live_kv and not self.mixed_batching:
             raise ValueError(

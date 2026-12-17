@@ -487,6 +487,10 @@ class LlamaAttention(nn.Module):
             config.neuron_config
             and getattr(config.neuron_config, "mixed_decode_live_kv", False)
         )
+        self.mixed_ragged_attention = bool(
+            config.neuron_config
+            and getattr(config.neuron_config, "mixed_ragged_attention", False)
+        )
         self.decode_pad_block_table = bool(
             config.neuron_config
             and getattr(config.neuron_config, "decode_pad_block_table", False)
@@ -906,6 +910,12 @@ class LlamaAttention(nn.Module):
         )
         self._write_paged_kv_cache(k, v, slots, block_size)
 
+        if self.mixed_ragged_attention:
+            # 3-4. All C + B rows in one ragged kernel over the cache.
+            return self._mixed_ragged_tail(
+                q, positions, C, chunk_meta, decode_meta, sequence_parallel
+            )
+
         # 3. Chunk attention.
         q_chunk = q[:C].reshape(C, nh, dh).transpose(0, 1)  # [Nh, C, Dh]
         kv_segment_size = chunk_meta.get("kv_segment_size")
@@ -1030,6 +1040,61 @@ class LlamaAttention(nn.Module):
             # >>> PARALLELISM: one reduce-scatter for both parts, back to SP <<<
             return self.tp_group.reduce_scatter(output, dim=0).contiguous()
         # >>> PARALLELISM: one all-reduce for both parts <<<
+        self.attn_tp_group.all_reduce(output)
+        return output
+
+    def _mixed_ragged_tail(
+        self, q, positions, C, chunk_meta, decode_meta, sequence_parallel
+    ):
+        """Attention of a mixed step's C + B rows in ``ragged_attention``, then
+        one ``o_proj`` and one reduce (all-reduce, or reduce-scatter when
+        ``sequence_parallel``).
+
+        The chunk's static prior bucket is its ``kv_segment_size`` (the
+        ``prefill_prefix_flash`` prior bucket, or 0 for a first segment); the
+        runtime prior is ``cached_seq_len``. The cache already holds every
+        row's K/V.
+        """
+        if chunk_meta.get("packed_seq_start") is not None:
+            raise NotImplementedError(
+                "mixed_ragged_attention runs one prompt per chunk (no mixed_pack_prompts)."
+            )
+        prior_bucket = int(chunk_meta.get("kv_segment_size") or 0)
+        if prior_bucket and not chunk_meta.get("prefix_flash"):
+            raise ValueError(
+                "mixed_ragged_attention needs prefill_prefix_flash after a cached "
+                "prefix: its kv_segment_size is the static prior bucket of the chunk."
+            )
+        if prior_bucket:
+            cached = chunk_meta["cached_seq_len"]
+        else:
+            cached = torch.zeros((1, 1), dtype=torch.int32, device=q.device)
+        T = q.shape[0]
+        nh, nkh, dh = (
+            self.num_attention_heads_per_rank,
+            self.num_key_value_heads_per_rank,
+            self.head_dim,
+        )
+        attn = NF.ragged_attention(
+            q.reshape(T, nh * dh),
+            self.k_cache,
+            self.v_cache,
+            C,
+            prior_bucket,
+            cached,
+            chunk_meta["block_table_tensor"],
+            positions[C:],
+            decode_meta["block_table_tensor"],
+            nh,
+            nkh,
+            self.scaling,
+        )  # [T, Nh * Dh]
+        attn = attn.reshape(T, nh, dh).permute(1, 2, 0)  # [Nh, Dh, T]
+        output = NF.o_proj(attn.unsqueeze(0), self.o_proj_weight, None).squeeze(0)
+        if sequence_parallel:
+            # >>> PARALLELISM: one reduce-scatter for all rows, back to SP <<<
+            return self.tp_group.reduce_scatter(output, dim=0).contiguous()
+        # >>> PARALLELISM: one all-reduce for all rows <<<
         self.attn_tp_group.all_reduce(output)
         return output
 
