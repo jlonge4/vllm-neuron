@@ -56,7 +56,6 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
     W = S * P_ROWS  # query columns of the tile
     rw = W // G  # columns of one group (G > 1 only with S == 1)
     r = P_ROWS // G
-    NK = nfolds * FK
     rows = w * W
     qidx, qp, qTg = [], [], []
     for s in range(S):
@@ -87,6 +86,22 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
 
     def blocks(g, fo):
         return ids[0:NBF, g * nfolds + fo : g * nfolds + fo + 1]
+
+    def k_fold(g, fo):
+        bidx = blocks(g, fo)
+        kT = nl.ndarray((D, 1, BS, NBF), dtype=k_blk.dtype, buffer=nl.sbuf)
+        nisa.dma_transpose(
+            dst=kT,
+            src=k_blk.ap(
+                pattern=[[BS * D, NBF], [1, 1], [D, BS], [1, D]],
+                offset=0,
+                vector_offset=bidx.view(nl.uint32),
+                indirect_dim=0,
+            ),
+            axes=(3, 1, 2, 0),
+            dge_mode=nisa.dge_mode.swdge,
+        )
+        return kT.reshape((D, FK))
 
     # Per fold: masked scores, fold max m_f, P_f = exp(S_f - m_f) with row sum
     # l_f, and O^T_f = V_f^T P_f^T. Folds combine at the end (split-K):
