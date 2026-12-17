@@ -62,6 +62,10 @@ def _process_item(w, M, nfolds, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_fl
     nisa.memset(dst=l, value=0.0)
     acc = nl.ndarray((M, D), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(dst=acc, value=0.0)
+    # Key position of each fold column relative to the fold start; fold fo
+    # compares it with qp - fo * FK.
+    keypos = nl.ndarray((M, FK), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=keypos, pattern=[[1, BS], [BS, NBF]], offset=0, channel_multiplier=0)
 
     for fo in range(nfolds):
         bidx = nl.ndarray((NBF, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -89,10 +93,10 @@ def _process_item(w, M, nfolds, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_fl
         kT2 = kT.reshape((D, FK))
 
         s = nl.ndarray((M, FK), dtype=nl.float32, buffer=nl.sbuf)
-        keypos = nl.ndarray((M, FK), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.iota(dst=keypos, pattern=[[1, BS], [BS, NBF]], offset=fo * FK, channel_multiplier=0)
+        qrel = nl.ndarray((M, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=qrel, data=qp, op0=nl.subtract, operand0=float(fo * FK))
         bias = nl.ndarray((M, FK), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=bias, data=keypos, op0=nl.greater, operand0=qp, op1=nl.multiply, operand1=NEG)
+        nisa.tensor_scalar(dst=bias, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
         for c in range(FK // SC):
             s_ps = nl.ndarray((M, SC), dtype=nl.float32, buffer=nl.psum)
             nisa.nc_matmul(dst=s_ps, stationary=qT, moving=kT2[0:D, c * SC : (c + 1) * SC])
