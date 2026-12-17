@@ -1,5 +1,29 @@
 # vLLM Neuron Plugin
 
+## Fork branch `mixed-fused-attn`: ragged mixed batching (work in progress)
+
+GPU-style mixed batching: each step runs every running decode plus one prompt chunk, and one NKI kernel
+(`vllm_neuron/functional/attention/ragged_attention.py`) does the attention for the chunk rows and all
+decode rows in one loop. Enable with `mixed_batching`, `mixed_shared_projections`, `prefill_prefix_flash`
+and `mixed_ragged_attention` in `neuron_config`.
+
+First proof of concept, Llama-3.1-8B shapes (Hermes-3-Llama-3.1-8B), trn2.3xlarge, TP4 LNC2, bf16,
+8192 in / 1024 out, max-num-seqs 8, 1024-token chunks. Vanilla is the unmodified vllm-neuron 0.32.0.1.3.0
+image with the same token budget.
+
+| conc | arm | TTFT p90 ms | TPOT p90 ms | ITL p99 ms | E2E p90 s | out tok/s |
+|---|---|---|---|---|---|---|
+| 1 | vanilla | 423 | 9.90 | 12.3 | 10.55 | 97.1 |
+| 1 | ragged mixed | 1291 | 9.33 | 11.8 | 10.83 | 94.6 (-2.6%) |
+| 4 | vanilla | 1589 | 14.70 | 15.9 | 15.46 | 265.0 |
+| 4 | ragged mixed | 1279 | 14.59 | 97.6 | 16.18 | 259.1 (-2.2%) |
+| 8 | vanilla | 3162 | 22.47 | 21.9 | 23.44 | 349.7 |
+| 8 | ragged mixed | 1804 | 21.43 | 99.7 | 23.54 | 358.0 (+2.4%) |
+
+Decode (TPOT) is faster at every concurrency. Prefill is slower: 1024-token chunks take 8 steps for an
+8192 prompt where vanilla takes 2. A run with 4096-token chunks is next. Kernel timings vs the split
+kernels: `TACTICS.md`. Full tables and files: `RESULTS_MIXED_LEAN.md`.
+
 The vLLM Neuron plugin is the recommended serving solution for large language models on AWS Trainium. It extends [vLLM](https://docs.vllm.ai/) with a Neuron backend, providing the same vLLM APIs and configuration you are already familiar with.
 
 > **If you are using vLLM with NxD Inference (0.5.x plugin version),** see the [release-0.5.3 branch](https://github.com/aws-neuron/private-vllm-neuron/tree/release-0.5.3) and the [NxD Inference + vLLM documentation](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/libraries/nxd-inference/index.html). To migrate to the plugin based on 0.21.0+, see the [migration guide](docs/getting-started/migration-nxdi-to-vllm-neuron.md).
