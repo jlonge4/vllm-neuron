@@ -178,6 +178,7 @@ def ragged_attention_kernel(
     items += [(w, dec_rows, dec_folds, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_items)]
     # Key position of each fold column relative to the fold start, built once:
     # fold fo of an item compares it with (row position - fo * fold keys).
+    bs = k_cache.shape[2]
     keypos = nl.ndarray((128, bs * NBF), dtype=nl.float32, buffer=nl.sbuf)
     nisa.iota(dst=keypos, pattern=[[1, bs], [bs, NBF]], offset=0, channel_multiplier=0)
     for i, (w, M, nt, qr, qps, kvr) in enumerate(items):
