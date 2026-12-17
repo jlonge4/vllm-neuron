@@ -254,7 +254,7 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
         yield
 
 
-S_DMA_T = 2  # chunk sub-tiles whose P is transposed by DMA; the rest by PE (balances DMA and PE)
+S_DMA_T = 4  # chunk sub-tiles whose P is transposed by DMA; the rest by PE (balances DMA and PE)
 KT_MAX = 24  # 128-key tiles per chunk fold at most (fp32 scores fit 12 KB of PSUM)
 
 
@@ -396,6 +396,7 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
                 nisa.dma_transpose(
                     dst=pTb.ap([[nkt * W, P_ROWS], [1, 1], [W, m4], [1, P_ROWS]], offset=c4 * W + s * P_ROWS),
                     src=ps.ap([[FKf, P_ROWS], [1, 1], [P_ROWS, m4], [1, P_ROWS]], offset=c4 * P_ROWS),
+                    dge_mode=nisa.dge_mode.hwdge,
                 )
             p.append(ps)
             yield
