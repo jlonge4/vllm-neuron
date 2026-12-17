@@ -144,11 +144,18 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
     for fo in range(nfolds):
         # pT column t * W + s * 128 + row: P^T of offset t, all sub-tiles side by side.
         pT = nl.ndarray((NBF, BS * W), dtype=v_blk.dtype, buffer=nl.sbuf)
-        for t in range(BS):
-            for s in range(S):
-                pT_ps = nl.ndarray((NBF, P_ROWS), dtype=v_blk.dtype, buffer=nl.psum)
-                nisa.nc_transpose(dst=pT_ps, data=p[s][0:P_ROWS, fo * FK + t * NBF : fo * FK + (t + 1) * NBF])
-                nisa.tensor_copy(dst=pT[0:NBF, t * W + s * P_ROWS : t * W + (s + 1) * P_ROWS], src=pT_ps)
+        # Transpose j = t * S + s lands at pT columns j * 128; TB transposes
+        # share one PSUM tile and one copy.
+        TB = SC // P_ROWS
+        for j0 in range(0, BS * S, TB):
+            pT_ps = nl.ndarray((NBF, TB * P_ROWS), dtype=v_blk.dtype, buffer=nl.psum)
+            for jj in range(TB):
+                t, s = divmod(j0 + jj, S)
+                nisa.nc_transpose(
+                    dst=pT_ps[0:NBF, jj * P_ROWS : (jj + 1) * P_ROWS],
+                    data=p[s][0:P_ROWS, fo * FK + t * NBF : fo * FK + (t + 1) * NBF],
+                )
+            nisa.tensor_copy(dst=pT[0:NBF, j0 * P_ROWS : (j0 + TB) * P_ROWS], src=pT_ps)
         for g in range(G):
             bidx = blocks(g, fo)
             v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
@@ -199,7 +206,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step.
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
