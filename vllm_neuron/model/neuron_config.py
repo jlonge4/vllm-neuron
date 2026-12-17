@@ -271,6 +271,13 @@ class NeuronConfig:
     # cuts the mixed graph count; a mixed step pads its decode rows up to the
     # next listed bucket. The largest must be the largest eligible bucket.
     mixed_decode_row_buckets: list[int] | None = None
+    # Mixed batching: the most prompts packed into one mixed step. 1 keeps one
+    # prefill chunk per step. With more, a mixed step with no running prefill
+    # continuation admits up to this many waiting prompts that each fit whole
+    # in the chunk bucket (first segments, no cached prefix). They sit back to
+    # back in the chunk and its flash attention gets per-row sequence bounds
+    # (block-diagonal causal). A chunk after a cached prefix still runs alone.
+    mixed_pack_prompts: int = 1
 
     @classmethod
     def from_dict(cls, config_dict: dict) -> "NeuronConfig":
@@ -371,6 +378,7 @@ class NeuronConfig:
             prefill_prefix_flash=config_dict.get("prefill_prefix_flash", False),
             prefix_prior_buckets=config_dict.get("prefix_prior_buckets"),
             mixed_decode_row_buckets=config_dict.get("mixed_decode_row_buckets"),
+            mixed_pack_prompts=config_dict.get("mixed_pack_prompts", 1),
         )
 
     def __post_init__(self):
@@ -425,6 +433,19 @@ class NeuronConfig:
         if not isinstance(self.mixed_batching, bool):
             raise TypeError(
                 f"mixed_batching must be a boolean, got {self.mixed_batching!r}"
+            )
+        if (
+            not isinstance(self.mixed_pack_prompts, int)
+            or isinstance(self.mixed_pack_prompts, bool)
+            or self.mixed_pack_prompts < 1
+        ):
+            raise ValueError(
+                f"mixed_pack_prompts must be an int >= 1, got {self.mixed_pack_prompts!r}"
+            )
+        if self.mixed_pack_prompts > 1 and not self.mixed_batching:
+            raise ValueError(
+                "mixed_pack_prompts > 1 needs mixed_batching. Set mixed_batching to "
+                "true, or remove mixed_pack_prompts."
             )
         if not isinstance(self.mixed_segmented_variants, bool):
             raise TypeError(

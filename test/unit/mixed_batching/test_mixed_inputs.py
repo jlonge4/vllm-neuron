@@ -436,3 +436,184 @@ def test_forward_adapter_stock_decode_unchanged(state):
         torch.tensor(list(idx) + [rs.sink_slot]),
     )
     assert ids.tolist() == [7, 9, 0]
+
+
+@pytest.fixture
+def pack_state():
+    """Two decode rows and four new prompts (first segments).
+
+    Slot 0: decode d0, count 70. Slot 1: decode d2, count 130.
+    Slots 2-5: prompts q1..q4 of 100, 64, 300, 900 tokens, nothing computed.
+    """
+    rs = NeuronRequestState(
+        max_num_reqs=8,
+        max_model_len=MAX_MODEL_LEN,
+        vocab_size=1000,
+        device=torch.device("cpu"),
+        block_sizes=[BLOCK_SIZE],
+    )
+    rs.add_request("d0", 64, list(range(10, 80)), 70, 100, (_blocks(1, 71),))
+    rs.add_request("d2", 130, list(range(5, 135)), 130, 100, (_blocks(10, 131),))
+    first = 20
+    for rid, n in (("q1", 100), ("q2", 64), ("q3", 300), ("q4", 900)):
+        rs.add_request(rid, n, list(range(1, n + 1)), 0, 10, (_blocks(first, n),))
+        first += -(-n // BLOCK_SIZE)
+    return rs
+
+
+_PACK_LENS = {"q1": 100, "q2": 64, "q3": 300, "q4": 900}
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+@pytest.mark.parametrize("cut", [False, True])
+def test_packed_mixed_inputs(pack_state, k, cut):
+    """K first-segment prompts back to back: positions, slots, bounds, sample rows."""
+    rs = pack_state
+    prompts = ["q1", "q2", "q3", "q4"][:k]
+    order = ["d0"] + prompts + ["d2"]  # chunk rows anywhere in the active order
+    idx = rs.build_idx_mapping(order)
+    lens = dict(_PACK_LENS)
+    if cut:
+        # The last prompt's chunk is cut on a block (does not end the prompt).
+        lens[prompts[-1]] = 32
+    num_computed = np.array([70 if r == "d0" else 130 if r == "d2" else 0 for r in order])
+    query_lens = np.array([lens[r] if r.startswith("q") else 1 for r in order])
+    prefill_lens = rs.prefill_len[idx.astype(np.int64)].astype(np.int64)
+    chunk_rows = [order.index(r) for r in prompts]
+    total = sum(lens[r] for r in prompts)
+    Cp = 2048
+    host = build_mixed_step_inputs(
+        rs,
+        idx,
+        num_computed,
+        query_lens,
+        prefill_lens,
+        chunk_row=chunk_rows,
+        chunk_bucket=Cp,
+        decode_bucket=B,
+        decode_ctx_num_blocks=[2048 // BLOCK_SIZE],
+        max_model_len=MAX_MODEL_LEN,
+        pack=4,
+    )
+    slot = {r: int(idx[i]) for i, r in enumerate(order)}
+    off = 0
+    for r in prompts:
+        n = lens[r]
+        np.testing.assert_array_equal(host.positions[off : off + n], np.arange(n))
+        np.testing.assert_array_equal(
+            host.linear_idx[off : off + n], slot[r] * MAX_MODEL_LEN + np.arange(n)
+        )
+        raw = gather_block_rows_raw(rs, 0, np.array([slot[r]]), 1)
+        want = build_slot_mapping(raw, np.arange(n), np.zeros(n, dtype=np.int64), BLOCK_SIZE)
+        np.testing.assert_array_equal(host.chunk_slot_mappings[0][off : off + n], want)
+        assert (host.packed_seq_start[off : off + n] == off).all()
+        row = order.index(r)
+        assert host.sampling_positions[row] == off + n - 1
+        assert host.sample_position_ids[row] == n - 1
+        assert host.valid_rows[row] == (not (cut and r == prompts[-1]))
+        assert host.query_len_by_slot[slot[r]] == n
+        off += n
+    assert off == total
+    # Pads: null slots, attend to themselves, not valid input.
+    assert (host.chunk_slot_mappings[0][total:] == NULL_BLOCK_ID).all()
+    np.testing.assert_array_equal(host.packed_seq_start[total:], np.arange(total, Cp))
+    assert host.packed_seq_start.dtype == np.int32
+    assert host.input_valid_mask[:total].all() and not host.input_valid_mask[total:Cp].any()
+    # Decode rows: d0 then d2 in active order, at token rows C and C + 1.
+    assert host.sampling_positions[order.index("d0")] == Cp
+    assert host.sampling_positions[order.index("d2")] == Cp + 1
+    np.testing.assert_array_equal(host.positions[Cp : Cp + 2], [70, 130])
+    # B + P output rows; rows past the active ones are pads.
+    assert len(host.valid_rows) == B + 4
+    assert host.valid_rows[len(order) :] == (False,) * (B + 4 - len(order))
+    assert host.cached_seq_len == 0
+
+
+def test_packed_inputs_reject_a_cached_prefix_next_to_others(state):
+    rs = state
+    rs.add_request("q9", 100, list(range(1, 101)), 0, 10, (_blocks(60, 100),))
+    order = ["d0", "p1", "q9", "d2"]
+    idx = rs.build_idx_mapping(order)
+    with pytest.raises(AssertionError, match="runs alone"):
+        build_mixed_step_inputs(
+            rs,
+            idx,
+            np.array([70, 512, 0, 130]),
+            np.array([1, 388, 100, 1]),
+            rs.prefill_len[idx.astype(np.int64)].astype(np.int64),
+            chunk_row=[1, 2],
+            chunk_bucket=C,
+            decode_bucket=B,
+            decode_ctx_num_blocks=[2048 // BLOCK_SIZE],
+            max_model_len=MAX_MODEL_LEN,
+            pack=4,
+        )
+
+
+def test_split_mixed_chunk_rows():
+    from vllm_neuron.vllm.worker.neuron_input_build import split_mixed_chunk_rows
+
+    assert split_mixed_chunk_rows(
+        [70, 0, 0, 130], [70, 600, 700, 130], [1, 2048, 2048, 1], max_chunks=4
+    ) == (1, 2)
+    with pytest.raises(RuntimeError, match="at most 2"):
+        split_mixed_chunk_rows([0, 0, 0, 7], [6, 7, 8, 7], [512, 512, 512, 1], max_chunks=2)
+
+
+def test_unpacked_inputs_have_no_seq_start(state):
+    """pack = 1 (the default) builds no packed_seq_start and B + 1 output rows."""
+    rs = state
+    order = ["d0", "p1", "d2"]
+    idx = rs.build_idx_mapping(order)
+    host = build_mixed_step_inputs(
+        rs,
+        idx,
+        np.array([70, 0, 130]),
+        np.array([1, 300, 1]),
+        rs.prefill_len[idx.astype(np.int64)].astype(np.int64),
+        chunk_row=1,
+        chunk_bucket=C,
+        decode_bucket=B,
+        decode_ctx_num_blocks=[2048 // BLOCK_SIZE],
+        max_model_len=MAX_MODEL_LEN,
+    )
+    assert host.packed_seq_start is None
+    assert len(host.valid_rows) == B + 1
+
+
+def test_packed_metadata_carries_seq_start():
+    adapter = _forward_adapter_module()
+    groups = [
+        types.SimpleNamespace(
+            layer_names=["layers.0.self_attn", "layers.1.self_attn"],
+            kv_cache_spec=types.SimpleNamespace(block_size=BLOCK_SIZE),
+        )
+    ]
+    seq_start = torch.zeros(C, dtype=torch.int32)
+    meta = adapter.build_mixed_attention_metadata(
+        groups,
+        num_chunk_tokens=C,
+        chunk_block_tables=[torch.zeros(1, 8, dtype=torch.int32)],
+        chunk_slot_mappings=[torch.zeros(C, dtype=torch.int64)],
+        cached_seq_len=torch.zeros(1, 1, dtype=torch.int32),
+        kv_segment_size=0,
+        decode_block_tables=[torch.zeros(B, 8, dtype=torch.int32)],
+        decode_slot_mappings=[torch.zeros(B, dtype=torch.int64)],
+        packed_seq_start=seq_start,
+    )
+    for name in groups[0].layer_names:
+        chunk = meta[name]["mixed_chunk"][name]
+        assert chunk["packed_seq_start"] is seq_start
+        assert "packed_seq_start" not in meta[name]["mixed_decode"][name]
+    with pytest.raises(ValueError, match="first segments"):
+        adapter.build_mixed_attention_metadata(
+            groups,
+            num_chunk_tokens=C,
+            chunk_block_tables=[torch.zeros(1, 8, dtype=torch.int32)],
+            chunk_slot_mappings=[torch.zeros(C, dtype=torch.int64)],
+            cached_seq_len=torch.zeros(1, 1, dtype=torch.int32),
+            kv_segment_size=1024,
+            decode_block_tables=[torch.zeros(B, 8, dtype=torch.int32)],
+            decode_slot_mappings=[torch.zeros(B, dtype=torch.int64)],
+            packed_seq_start=seq_start,
+        )

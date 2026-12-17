@@ -195,8 +195,9 @@ def build_mixed_attention_metadata(
     decode_block_tables: Sequence[torch.Tensor],
     decode_slot_mappings: Sequence[torch.Tensor],
     prefix_flash: bool = False,
+    packed_seq_start: torch.Tensor | None = None,
 ) -> dict[str, dict]:
-    """Build per-layer metadata for a mixed step (one chunk next to decode rows).
+    """Build per-layer metadata for a mixed step (chunk tokens next to decode rows).
 
     A mixed step has C chunk tokens followed by B decode rows. The model runs
     the whole step in the decode (replicated) layout, so the top-level dict
@@ -227,6 +228,11 @@ def build_mixed_attention_metadata(
         decode_slot_mappings: Per group ``[B]`` int64 decode KV-write slots.
         prefix_flash: Mark the chunk for ``prefix_flash_attention`` when
             ``kv_segment_size`` is positive.
+        packed_seq_start: ``[C]`` int32 start row of each chunk row's prompt,
+            for several first-segment prompts packed in the chunk
+            (``mixed_pack_prompts`` > 1); a pad row names its own row. The
+            chunk metadata then carries ``packed_seq_start`` and its flash
+            attention is block-diagonal causal. None for one prompt.
 
     Returns:
         A mapping from layer name to its group's mixed metadata dict.
@@ -246,6 +252,14 @@ def build_mixed_attention_metadata(
     # raises otherwise), so prefix_flash_attention may read it back per block.
     for per_layer in {id(v): v for v in chunk.values()}.values():
         per_layer["chunk_block_aligned"] = True
+    if packed_seq_start is not None:
+        if kv_segment_size:
+            raise ValueError(
+                "packed_seq_start packs first segments only; a chunk after a "
+                "cached prefix (kv_segment_size > 0) runs alone."
+            )
+        for per_layer in {id(v): v for v in chunk.values()}.values():
+            per_layer["packed_seq_start"] = packed_seq_start
     decode = build_attention_metadata(
         kv_cache_groups,
         list(decode_block_tables),

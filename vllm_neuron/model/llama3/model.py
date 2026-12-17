@@ -149,6 +149,42 @@ def _segmented_attention_cp_prefill(
 # =============================================================================
 
 
+def _packed_seq_bounds(
+    seq_start: torch.Tensor | None, n_heads: int, n_rows: int
+) -> dict:
+    """Return the attention_cte sequence-packing bounds of a packed chunk.
+
+    Several first-segment prompts packed back to back in one chunk: row ``i``
+    attends to keys ``[seq_start[i], i + 1)``, its own prompt up to itself.
+    A pad row names its own row as its start, so it attends to itself only.
+    All-zero starts give the plain causal mask (one prompt).
+
+    Args:
+        seq_start: ``[n_rows]`` int start row of each row's prompt, or None.
+        n_heads: Query heads per rank (the kernel batch).
+        n_rows: Chunk rows.
+
+    Returns:
+        ``{"bound_min", "bound_max"}``, each ``[n_heads, n_rows, 1]`` float32
+        (inclusive lower, exclusive upper), or ``{}`` when ``seq_start`` is
+        None.
+    """
+    if seq_start is None:
+        return {}
+    rows = torch.arange(n_rows, device=seq_start.device)
+    return dict(
+        bound_min=seq_start.to(torch.float32)
+        .view(1, n_rows, 1)
+        .expand(n_heads, n_rows, 1)
+        .contiguous(),
+        bound_max=(rows + 1)
+        .to(torch.float32)
+        .view(1, n_rows, 1)
+        .expand(n_heads, n_rows, 1)
+        .contiguous(),
+    )
+
+
 def _lora_kwargs(adapter_ids: torch.Tensor | None) -> dict:
     """Return the LoRA keyword arguments for an attention or MLP call.
 
@@ -907,6 +943,7 @@ class LlamaAttention(nn.Module):
                 tp_q=False,
                 tp_out=True,
                 allow_vector_exp=False,
+                **_packed_seq_bounds(chunk_meta.get("packed_seq_start"), nh, C),
             )  # [Nh, Dh, C]
 
         # 4. Decode attention core on the decode rows.
@@ -1255,20 +1292,11 @@ class LlamaAttention(nn.Module):
 
             # Packed first segments (several prompts in one chunk): each row
             # attends only inside its own prompt, [seq start, row + 1).
-            bounds = {}
-            seq_start = attn_metadata[layer_name].get("packed_seq_start")
-            if seq_start is not None:
-                n_heads, n_rows = q_flash.shape[0], q_flash.shape[2]
-                rows = torch.arange(n_rows, device=seq_start.device)
-                bounds = dict(
-                    bound_min=seq_start.to(torch.float32)
-                    .view(1, n_rows, 1)
-                    .expand(n_heads, n_rows, 1),
-                    bound_max=(rows + 1)
-                    .to(torch.float32)
-                    .view(1, n_rows, 1)
-                    .expand(n_heads, n_rows, 1),
-                )
+            bounds = _packed_seq_bounds(
+                attn_metadata[layer_name].get("packed_seq_start"),
+                q_flash.shape[0],
+                q_flash.shape[2],
+            )
             attn_output = NF.flash_attention(
                 q_flash,
                 k_flash,
