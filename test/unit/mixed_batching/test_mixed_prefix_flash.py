@@ -63,7 +63,7 @@ def test_first_segment_never_marked():
 
 
 def _runner(prefix_flash, prior_buckets=None, segmented_variants=True,
-            max_model_len=4096, mixed_chunks=(896,)):
+            max_model_len=4096, mixed_chunks=(896,), runtime_prior=False):
     from vllm_neuron.vllm.worker.neuron_model_runner_v2 import NeuronModelRunnerV2
 
     r = SimpleNamespace(
@@ -71,6 +71,7 @@ def _runner(prefix_flash, prior_buckets=None, segmented_variants=True,
             prefill_first_segment_flash=True,
             prefill_prefix_flash=prefix_flash,
             prefix_prior_buckets=prior_buckets,
+            prefill_runtime_prior=runtime_prior,
             num_batched_tokens_buckets=[512, 1024],
             kv_segment_size_buckets=[1024],
             mixed_segmented_variants=segmented_variants,
@@ -85,6 +86,7 @@ def _runner(prefix_flash, prior_buckets=None, segmented_variants=True,
         "first_segment_flash_enabled",
         "prefix_flash_enabled",
         "prefix_prior_buckets",
+        "runtime_prior_segment",
         "prefix_prior_bucket",
         "prefill_segment_buckets",
         "_mixed_chunk_kv_segment_size",
@@ -189,6 +191,53 @@ def test_mixed_compile_targets(prefix_flash, segmented_variants, variants):
         got = [s for c, bb, ctx, s in targets if bb == b]
         assert got == variants
         assert all(type(s) is type(v) for s, v in zip(got, variants))
+
+
+def test_runtime_prior_collapses_to_one_prior_bucket():
+    r = _runner(True, max_model_len=9216, mixed_chunks=(1024,), runtime_prior=True)
+    assert r.runtime_prior_segment() == 1024
+    assert r.prefix_prior_buckets() == [9216]
+    # Every prior, 0 to 9184, takes the one bucket.
+    for cached in (0, 32, 1000, 4096, 9184):
+        assert r._mixed_chunk_kv_segment_size(cached, True) == 9216
+    # Rounded up to the segment.
+    r = _runner(True, max_model_len=9000, mixed_chunks=(1024,), runtime_prior=True)
+    assert r.prefix_prior_buckets() == [9216]
+    # Off: the doubling buckets; without prefix flash the flag does nothing.
+    assert _runner(True, max_model_len=9216, mixed_chunks=(1024,)).prefix_prior_buckets() == [
+        1024, 2048, 4096, 8192, 9216
+    ]
+    assert _runner(False, runtime_prior=True).runtime_prior_segment() == 0
+
+
+def test_runtime_prior_cuts_mixed_graphs():
+    on = _runner(True, max_model_len=9216, mixed_chunks=(1024,), runtime_prior=True)
+    off = _runner(True, max_model_len=9216, mixed_chunks=(1024,))
+    n_on = len(_worker(on)[1]._mixed_compile_targets(_worker(on)[0]))
+    n_off = len(_worker(off)[1]._mixed_compile_targets(_worker(off)[0]))
+    # Per decode target: first segment + 1 prior bucket instead of + 5.
+    assert (n_on, n_off) == (2 * 2, 2 * 6)
+
+
+@pytest.mark.parametrize("runtime_prior, expected", [(True, 1024), (False, None)])
+def test_step_metadata_marks_runtime_prior(runtime_prior, expected):
+    from vllm_neuron.vllm.worker.neuron_model_runner_v2 import NeuronModelRunnerV2
+
+    r = _runner(True, runtime_prior=runtime_prior)
+    r._kv_cache_config = SimpleNamespace(kv_cache_groups=_groups())
+    meta = NeuronModelRunnerV2._build_step_attention_metadata(r, _mixed_model_input(896))
+    chunk = meta["layers.0.self_attn"]["mixed_chunk"]["layers.0.self_attn"]
+    assert chunk.get("runtime_prior_segment") == expected
+
+
+def test_runtime_prior_config_validation():
+    from vllm_neuron.model.neuron_config import NeuronConfig
+
+    with pytest.raises(ValueError):
+        NeuronConfig(prefill_runtime_prior=True)
+    with pytest.raises(TypeError):
+        NeuronConfig(prefill_prefix_flash=True, prefill_runtime_prior=1)
+    assert NeuronConfig(prefill_prefix_flash=True, prefill_runtime_prior=True).prefill_runtime_prior
 
 
 def test_mixed_compile_targets_with_explicit_prior_buckets():

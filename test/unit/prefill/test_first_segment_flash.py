@@ -29,6 +29,7 @@ def _runner(flag, kv_segment_size=1024, dp_collectives=False, prefix_flash=False
         "first_segment_flash_enabled",
         "prefix_flash_enabled",
         "prefix_prior_buckets",
+        "runtime_prior_segment",
         "prefix_prior_bucket",
         "prefill_segment_buckets",
     ):

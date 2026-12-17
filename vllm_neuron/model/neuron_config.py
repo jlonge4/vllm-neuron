@@ -266,6 +266,13 @@ class NeuronConfig:
     # prefix runs in any bucket that holds it; fewer buckets mean fewer
     # graphs and more masked prior work.
     prefix_prior_buckets: list[int] | None = None
+    # With prefill_prefix_flash, attend over the cached prior with a runtime
+    # length: the chunk kernel loops over only the live prior segments
+    # (cached_seq_len rounded up to the KV segment size), read block by block
+    # from the paged cache. One prior bucket (max_model_len rounded up to the
+    # segment) then serves every prefix, and a short prior costs only its own
+    # length. Off keeps the static prior buckets.
+    prefill_runtime_prior: bool = False
     # Mixed batching: the decode row buckets that get mixed graphs. None keeps
     # every eligible decode bucket. A short list (for example [8, 32, 128])
     # cuts the mixed graph count; a mixed step pads its decode rows up to the
@@ -370,6 +377,7 @@ class NeuronConfig:
             ),
             prefill_prefix_flash=config_dict.get("prefill_prefix_flash", False),
             prefix_prior_buckets=config_dict.get("prefix_prior_buckets"),
+            prefill_runtime_prior=config_dict.get("prefill_runtime_prior", False),
             mixed_decode_row_buckets=config_dict.get("mixed_decode_row_buckets"),
         )
 
@@ -475,6 +483,16 @@ class NeuronConfig:
             raise TypeError(
                 "prefill_prefix_flash must be a boolean, got "
                 f"{self.prefill_prefix_flash!r}"
+            )
+        if not isinstance(self.prefill_runtime_prior, bool):
+            raise TypeError(
+                "prefill_runtime_prior must be a boolean, got "
+                f"{self.prefill_runtime_prior!r}"
+            )
+        if self.prefill_runtime_prior and not self.prefill_prefix_flash:
+            raise ValueError(
+                "prefill_runtime_prior needs prefill_prefix_flash. Set "
+                "prefill_prefix_flash to true, or remove prefill_runtime_prior."
             )
         if self.prefix_prior_buckets is not None:
             buckets = list(self.prefix_prior_buckets)

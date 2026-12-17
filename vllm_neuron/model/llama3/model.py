@@ -880,6 +880,7 @@ class LlamaAttention(nn.Module):
                 k=k[:, :C],
                 v=v[:, :C],
                 tp_out=True,
+                runtime_segment=chunk_meta.get("runtime_prior_segment", 0),
             )  # [Nh, Dh, C]
         elif kv_segment_size:
             chunk_attn = NF.segmented_attention(
@@ -1222,6 +1223,9 @@ class LlamaAttention(nn.Module):
                 scale=self.scaling,
                 tp_out=True,
                 chunk_valid=chunk_valid,
+                runtime_segment=attn_metadata[layer_name].get(
+                    "runtime_prior_segment", 0
+                ),
             )  # [Nh, Dh, T]
         elif kv_segment_size:
             # K/V cache write was folded into the qkv kernel above; just
