@@ -363,3 +363,18 @@ The leak test stays a hard gate at 100/100.
 
 Scrubbed bench JSONs for every row above are in `bench/final/` (per-request arrays, texts and the tokenizer id dropped; ITL p99 and max kept in `notes`).
 `bench/final/gsm8k_*.json` hold the GSM8K accuracy for each arm, without texts.
+
+### Decode QK-swap via zero-padded Q heads (negative, simulator)
+
+Idea: nkilib attention_tkg turns off its QK-swap (Q-stationary) MM1 when q heads per kv head times s_active is at most 4.
+Llama-3.1-8B TP4 has 4 q heads per kv head and s_active 1, so decode never takes it.
+Padding Q to 8 heads per kv head with zero W_qkv columns and zero W_out rows keeps the output exact and clears that check.
+`is_qk_swapped` at prior 4096: B=8 stays off with padding, B=32 turns on.
+Simulator instruction counts per layer per rank (nc_matmul + nc_transpose), prior 4096:
+
+| B | base | padded Q | output rel vs base |
+|---|---|---|---|
+| 8 | 1252 | 1422 (+14%) | 3.3e-3 |
+| 32 | 4354 | 4574 (+5%) | 0 |
+
+Padding adds PE instructions at both sizes, so this direction is dropped without a device compile.
