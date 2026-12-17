@@ -727,9 +727,9 @@ def _load_row_tile_trip_count(
 ):
     """vLLM-Neuron: load the FA trip count of one batch tile from per-row live lengths.
 
-    Sets ``reg`` to max(ceil(L / fa_tile_s_prior) - 1, 0), where L is the longest live context of the
-    tile's rows (halved first for interleaved LNC2 tiles, as the max_context_len path does). The FA loop
-    then runs ``reg`` dynamic tiles plus the static last tile.
+    Sets ``reg`` to the trip count of ``_live_trip_count_inplace`` for L, the longest live context of
+    the tile's rows (over all batch shards). The FA loop then runs ``reg`` dynamic tiles plus the static
+    last tile.
     """
     tile_bs = btc.tile_bs
     # With batch sharding every core runs the same loop structure (the rolled FA loop synchronizes the
