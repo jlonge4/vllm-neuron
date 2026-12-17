@@ -367,22 +367,32 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli, s_dma)
         pTb = nl.ndarray((P_ROWS, nkt * W), dtype=q_flat.dtype, buffer=nl.sbuf)
         p = []
         for s in range(S):
-            s_ps = nl.ndarray((P_ROWS, FKf), dtype=nl.float32, buffer=nl.psum)
-            for c in range(0, FKf, SC):
+            # QK and row max per 512-key piece, one PSUM bank each, so the next
+            # piece's QK overlaps this piece's max; partial maxima reduced after.
+            nch = -(-FKf // SC)
+            mpart = nl.ndarray((P_ROWS, nch), dtype=nl.float32, buffer=nl.sbuf)
+            sm = nl.ndarray((P_ROWS, FKf), dtype=nl.float32, buffer=nl.sbuf)
+            c0 = (d0 - a) * P_ROWS
+            for ci in range(nch):
+                c = ci * SC
                 n = min(SC, FKf - c)
+                s_ps = nl.ndarray((P_ROWS, SC), dtype=nl.float32, buffer=nl.psum)
                 nisa.nc_matmul(
-                    dst=s_ps[0:P_ROWS, c : c + n],
+                    dst=s_ps[0:P_ROWS, 0:n],
                     stationary=qT[s],
                     moving=KT[0:D, a * P_ROWS + c : a * P_ROWS + c + n],
                 )
-            if d0 < b:
-                c0 = (d0 - a) * P_ROWS
-                nisa.tensor_tensor(dst=s_ps[0:P_ROWS, c0:FKf], data1=s_ps[0:P_ROWS, c0:FKf], data2=bias, op=nl.add)
-            sm = nl.ndarray((P_ROWS, FKf), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar_reduce(
-                dst=sm, data=s_ps, op0=nl.multiply, operand0=1.0,
-                reduce_op=nl.maximum, reduce_res=m_all[s][0:P_ROWS, j : j + 1],
-            )
+                lo = max(c, c0)
+                if d0 < b and lo < c + n:
+                    nisa.tensor_tensor(
+                        dst=s_ps[0:P_ROWS, lo - c : n], data1=s_ps[0:P_ROWS, lo - c : n],
+                        data2=bias[0:P_ROWS, lo - c0 : c + n - c0], op=nl.add,
+                    )
+                nisa.tensor_scalar_reduce(
+                    dst=sm[0:P_ROWS, c : c + n], data=s_ps[0:P_ROWS, 0:n], op0=nl.multiply, operand0=1.0,
+                    reduce_op=nl.maximum, reduce_res=mpart[0:P_ROWS, ci : ci + 1],
+                )
+            nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, j : j + 1], op=nl.maximum, data=mpart, axis=(1,))
             negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, j : j + 1], op0=nl.multiply, operand0=-1.0)
             ps = nl.ndarray((P_ROWS, FKf), dtype=q_flat.dtype, buffer=nl.sbuf)
