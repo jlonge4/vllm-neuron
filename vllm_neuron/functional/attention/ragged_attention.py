@@ -254,6 +254,199 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
         yield
 
 
+KT_MAX = 24  # 128-key tiles per chunk fold at most (fp32 scores fit 12 KB of PSUM)
+
+
+def _chunk_kv_steps(w0, nfolds, NBF, k_blk, v_blk, kvblk, D, out):
+    """Load one kv head's chunk-sequence KV once, in key order (a generator).
+
+    ``out["KT"]``: K^T ``[D, keys]``; ``out["V"]``: V token-major, key tile
+    ``k`` at columns ``k * D`` of ``[128, keys / 128 * D]``. The KV blocks are
+    those of chunk tile ``w0`` (every chunk tile of the head has the same).
+    Gathered per fold of ``NBF`` blocks in (offset, block) order, then put in
+    key order by one strided copy; V is then transposed per 128 keys.
+    """
+    BS = k_blk.shape[1] // D
+    FK = BS * NBF
+    KT = nl.ndarray((D, nfolds * FK), dtype=k_blk.dtype, buffer=nl.sbuf)
+    VT = nl.ndarray((P_ROWS, nfolds * FK // P_ROWS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
+    ids = nl.ndarray((NBF, nfolds), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=ids, src=kvblk[w0 * NBF : (w0 + 1) * NBF, 0:nfolds])
+    for fo in range(nfolds):
+        bidx = ids[0:NBF, fo : fo + 1].view(nl.uint32)
+        for src_blk, is_k in ((k_blk, True), (v_blk, False)):
+            g = nl.ndarray((D, 1, BS, NBF), dtype=src_blk.dtype, buffer=nl.sbuf)
+            nisa.dma_transpose(
+                dst=g,
+                src=src_blk.ap(
+                    pattern=[[BS * D, NBF], [1, 1], [D, BS], [1, D]], offset=0, vector_offset=bidx, indirect_dim=0
+                ),
+                axes=(3, 1, 2, 0),
+                dge_mode=nisa.dge_mode.swdge,
+            )
+            # (offset t, block b) -> key order b * BS + t.
+            src_ko = g.reshape((D, FK)).ap(pattern=[[FK, D], [1, NBF], [NBF, BS]], offset=0)
+            if is_k:
+                nisa.tensor_copy(dst=KT[0:D, fo * FK : (fo + 1) * FK], src=src_ko)
+            else:
+                vT = nl.ndarray((D, FK), dtype=v_blk.dtype, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=vT, src=src_ko)
+                for k in range(FK // P_ROWS):
+                    v_ps = nl.ndarray((P_ROWS, D), dtype=v_blk.dtype, buffer=nl.psum)
+                    nisa.nc_transpose(dst=v_ps, data=vT[0:D, k * P_ROWS : (k + 1) * P_ROWS])
+                    kt = fo * FK // P_ROWS + k
+                    nisa.tensor_copy(dst=VT[0:P_ROWS, kt * D : (kt + 1) * D], src=v_ps)
+        yield
+    out["KT"], out["V"] = KT, VT
+
+
+def _chunk_folds(prior, C, qb):
+    """Key-tile folds ``(a, b)`` of chunk query block ``qb`` (causal: up to its last position)."""
+    q1 = min(prior + (qb + 1) * P_ROWS, prior + C) - 1
+    kt_end = q1 // P_ROWS + 1
+    nf = -(-kt_end // KT_MAX)
+    folds, a = [], 0
+    for f in range(nf):
+        n = kt_end // nf + (1 if f < kt_end % nf else 0)
+        folds.append((a, a + n))
+        a += n
+    return folds
+
+
+def _chunk_tile_steps(w, qb, S, prior, C, q_flat, qrows, qpos, kv, out_flat, coli):
+    """Causal flash attention of chunk tile ``w``: query block ``qb`` of ``S`` q
+    heads of one kv head, over that head's key-ordered KV ``kv`` (a generator).
+
+    Key tiles of 128 past the block's last position are skipped; only the (at
+    most two) key tiles holding positions >= its first position get the causal
+    bias. Softmax and PV per fold of key tiles, folds combined (split-K).
+    """
+    D = q_flat.shape[1]
+    W = S * P_ROWS
+    q0 = prior + qb * P_ROWS
+    kd0 = q0 // P_ROWS  # first key tile that needs the mask
+    folds = _chunk_folds(prior, C, qb)
+    nact = len(folds)
+    rows = w * W
+    qidx, qp, qT = [], [], []
+    for s in range(S):
+        qi = nl.ndarray((P_ROWS, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=qi, src=qrows[rows + s * P_ROWS : rows + (s + 1) * P_ROWS, 0:1])
+        pp = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=pp, src=qpos[rows + s * P_ROWS : rows + (s + 1) * P_ROWS, 0:1])
+        q_sb = nl.ndarray((P_ROWS, D), dtype=q_flat.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(
+            dst=q_sb,
+            src=q_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qi, indirect_dim=0),
+        )
+        qT_ps = nl.ndarray((D, P_ROWS), dtype=q_flat.dtype, buffer=nl.psum)
+        nisa.nc_transpose(dst=qT_ps, data=q_sb)
+        qt = nl.ndarray((D, P_ROWS), dtype=q_flat.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=qt, src=qT_ps)
+        qidx.append(qi)
+        qp.append(pp)
+        qT.append(qt)
+    KT, VT = kv["KT"], kv["V"]
+    m_all = [nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
+    l_all = [nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
+    oT_all = nl.ndarray((D, nact * W), dtype=nl.float32, buffer=nl.sbuf)
+    for j, (a, b) in enumerate(folds):
+        FKf = (b - a) * P_ROWS
+        d0 = max(a, kd0)
+        if d0 < b:
+            # Causal bias of key tiles d0..b-1, once (sub-tiles share positions).
+            nd = (b - d0) * P_ROWS
+            qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=qrel, data=qp[0], op0=nl.subtract, operand0=float(d0 * P_ROWS))
+            bias = nl.ndarray((P_ROWS, nd), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(
+                dst=bias, data=coli[0:P_ROWS, 0:nd], op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG
+            )
+        p = []
+        for s in range(S):
+            s_ps = nl.ndarray((P_ROWS, FKf), dtype=nl.float32, buffer=nl.psum)
+            for c in range(0, FKf, SC):
+                n = min(SC, FKf - c)
+                nisa.nc_matmul(
+                    dst=s_ps[0:P_ROWS, c : c + n],
+                    stationary=qT[s],
+                    moving=KT[0:D, a * P_ROWS + c : a * P_ROWS + c + n],
+                )
+            if d0 < b:
+                c0 = (d0 - a) * P_ROWS
+                nisa.tensor_tensor(dst=s_ps[0:P_ROWS, c0:FKf], data1=s_ps[0:P_ROWS, c0:FKf], data2=bias, op=nl.add)
+            sm = nl.ndarray((P_ROWS, FKf), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar_reduce(
+                dst=sm, data=s_ps, op0=nl.multiply, operand0=1.0,
+                reduce_op=nl.maximum, reduce_res=m_all[s][0:P_ROWS, j : j + 1],
+            )
+            negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, j : j + 1], op0=nl.multiply, operand0=-1.0)
+            ps = nl.ndarray((P_ROWS, FKf), dtype=q_flat.dtype, buffer=nl.sbuf)
+            nisa.activation_reduce(
+                dst=ps, op=nl.exp, data=sm, reduce_op=nl.add, reduce_res=l_all[s][0:P_ROWS, j : j + 1], bias=negm
+            )
+            p.append(ps)
+            yield
+        # PV, transposed: O^T[:, all sub-tiles] += V_k^T contracted with P^T_k, per key tile.
+        o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
+        for k in range(b - a):
+            pT_ps = nl.ndarray((P_ROWS, W), dtype=q_flat.dtype, buffer=nl.psum)
+            for s in range(S):
+                nisa.nc_transpose(
+                    dst=pT_ps[0:P_ROWS, s * P_ROWS : (s + 1) * P_ROWS], data=p[s][0:P_ROWS, k * P_ROWS : (k + 1) * P_ROWS]
+                )
+            pT = nl.ndarray((P_ROWS, W), dtype=q_flat.dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=pT, src=pT_ps)
+            kt = a + k
+            nisa.nc_matmul(dst=o_ps, stationary=VT[0:P_ROWS, kt * D : (kt + 1) * D], moving=pT, accumulate=(k > 0))
+            yield
+        nisa.tensor_copy(dst=oT_all[0:D, j * W : (j + 1) * W], src=o_ps)
+    yield from _combine_folds(S, nact, W, D, m_all, l_all, oT_all, qidx, out_flat)
+
+
+def _chunk_n_steps(S, prior, C, qb):
+    folds = _chunk_folds(prior, C, qb)
+    return sum(S + b - a for a, b in folds) + S
+
+
+def _combine_folds(S, nact, W, D, m_all, l_all, oT_all, qidx, out_flat):
+    """O = sum_f O_f exp(m_f - M) / sum_f l_f exp(m_f - M), rows scattered (one yield per sub-tile)."""
+    for s in range(S):
+        mx = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=mx, op=nl.maximum, data=m_all[s], axis=(1,))
+        negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=negm, data=mx, op0=nl.multiply, operand0=-1.0)
+        wf = nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=wf, op=nl.exp, data=m_all[s], bias=negm)
+        lw = nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=lw, data1=l_all[s], data2=wf, op=nl.multiply)
+        L = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=L, op=nl.add, data=lw, axis=(1,))
+        inv = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.reciprocal(dst=inv, data=L)
+        cf = nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=cf, data=wf, op0=nl.multiply, operand0=inv)
+        acc = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.sbuf)
+        for f in range(nact):
+            o_ps2 = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.psum)
+            c0 = f * W + s * P_ROWS
+            nisa.nc_transpose(dst=o_ps2, data=oT_all[0:D, c0 : c0 + P_ROWS])
+            if f == 0:
+                nisa.tensor_scalar(dst=acc, data=o_ps2, op0=nl.multiply, operand0=cf[0:P_ROWS, 0:1])
+            else:
+                term = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=term, data=o_ps2, op0=nl.multiply, operand0=cf[0:P_ROWS, f : f + 1])
+                nisa.tensor_tensor(dst=acc, data1=acc, data2=term, op=nl.add)
+        o = nl.ndarray((P_ROWS, D), dtype=out_flat.dtype, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=o, src=acc)
+        nisa.dma_copy(
+            dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qidx[s], indirect_dim=0),
+            src=o,
+        )
+        yield
+
+
 def _n_steps(S, G, nfolds, BS):
     """Number of yields of ``_tile_steps``."""
     # No yield while a score tile is in PSUM: two streams' tiles would not fit.
@@ -284,7 +477,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, causal fold skip).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, key-ordered causal chunk tiles).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
@@ -315,29 +508,32 @@ def ragged_attention_kernel(
     out_flat = nl.ndarray((R, D), dtype=q_flat.dtype, buffer=nl.shared_hbm)
     bs = k_cache.shape[2]
     nqb = -(-chunk_len // P_ROWS)
-    fk = chunk_nbf * bs  # keys per chunk fold
-    tiles = []
-    for w in range(n_chunk_tiles):
-        q0 = chunk_prior + (w % nqb) * P_ROWS
-        q1 = min(q0 + P_ROWS, chunk_prior + chunk_len) - 1
-        vis = [None if fo * fk > q1 else (fo + 1) * fk <= q0 for fo in range(chunk_folds)]
-        tiles.append((w, chunk_heads, 1, chunk_folds, chunk_nbf, chunk_qrows, chunk_qpos, chunk_kvrows, vis))
-    for w in range(n_dec_tiles):
-        tiles.append((w, 1, dec_groups, dec_folds, dec_nbf, dec_qrows, dec_qpos, dec_kvrows, [False] * dec_folds))
-    # Key position of each fold column relative to the fold start, built once
-    # per fold size: fold fo compares it with (row position - fo * fold keys).
-    keypos = {}
-    for nbf in sorted({chunk_nbf, dec_nbf}):
-        keypos[nbf] = nl.ndarray((P_ROWS, bs * nbf), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.iota(dst=keypos[nbf], pattern=[[1, bs], [bs, nbf]], offset=0, channel_multiplier=0)
-    # This core's tiles in two streams, decode and chunk, advanced in
-    # proportion so decode KV DMA runs under chunk compute.
+    # Column index 0..255 (fp32) for the causal bias of a chunk tile's diagonal key tiles.
+    coli = nl.ndarray((P_ROWS, 2 * P_ROWS), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=coli, pattern=[[1, 2 * P_ROWS]], offset=0, channel_multiplier=0)
+    keypos = nl.ndarray((P_ROWS, bs * dec_nbf), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.iota(dst=keypos, pattern=[[1, bs], [bs, dec_nbf]], offset=0, channel_multiplier=0)
+    # This core's work in two streams, decode and chunk, advanced in proportion
+    # so decode KV DMA runs under chunk compute. Chunk tiles go to the core of
+    # their kv head, which loads that head's chunk KV once.
     streams = [[], []]
-    for i, (w, S, G, nf, nbf, qr, qps, kvr, vis) in enumerate(tiles):
-        if i % num_shard == shard_id:
-            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf], vis)
-            streams[int(G > 1)].append((gen, _n_steps(S, G, sum(v is not None for v in vis), bs)))
-    total = [sum(n for _, n in st) for st in streams]
+    for kvh in range(n_chunk_tiles // nqb if nqb else 0):
+        if kvh % num_shard != shard_id:
+            continue
+        kv = {}
+        streams[0].append((_chunk_kv_steps(kvh * nqb, chunk_folds, chunk_nbf, k_blk, v_blk, chunk_kvrows, D, kv), chunk_folds))
+        for qb in range(nqb):
+            w = kvh * nqb + qb
+            gen = _chunk_tile_steps(w, qb, chunk_heads, chunk_prior, chunk_len, q_flat, chunk_qrows, chunk_qpos, kv, out_flat, coli)
+            streams[0].append((gen, _chunk_n_steps(chunk_heads, chunk_prior, chunk_len, qb)))
+    for w in range(n_dec_tiles):
+        if w % num_shard == shard_id:
+            gen = _tile_steps(
+                w, 1, dec_groups, dec_folds, dec_nbf, q_flat, k_blk, v_blk, dec_qrows, dec_qpos, dec_kvrows,
+                out_flat, keypos, [False] * dec_folds,
+            )
+            streams[1].append((gen, _n_steps(1, dec_groups, dec_folds, bs)))
+    total = [max(1, sum(n for _, n in st)) for st in streams]
     done = [0, 0]
     while any(streams):
         live = [k for k in (0, 1) if streams[k]]
