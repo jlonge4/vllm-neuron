@@ -135,12 +135,9 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                         moving=kT2[0:D, c * SC : (c + 1) * SC],
                         accumulate=(g > 0),
                     )
-            # Masked scores and their row max in one Vector pass.
             sm = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.scalar_tensor_tensor(
-                dst=sm, data=s_ps, op0=nl.multiply, operand0=1.0, op1=nl.add, operand1=bias,
-                reduce_op=nl.maximum, reduce_res=m_all[s][0:P_ROWS, fo : fo + 1],
-            )
+            nisa.tensor_tensor(dst=sm, data1=s_ps, data2=bias, op=nl.add)
+            nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, fo : fo + 1], op=nl.maximum, data=sm, axis=(1,))
             negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, fo : fo + 1], op0=nl.multiply, operand0=-1.0)
             ps = nl.ndarray((P_ROWS, FK), dtype=v_blk.dtype, buffer=nl.sbuf)
@@ -272,7 +269,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, fused mask+max).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
