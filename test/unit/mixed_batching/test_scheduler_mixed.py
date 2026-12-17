@@ -408,6 +408,34 @@ def test_lone_prompt_prefills_as_stock(model_dir, scheduler_cls):
     assert trace_mixed[0][0] == [("p0", 0, 3500, 4096, True)]
 
 
+def test_threshold_above_the_chunk_prefills_a_lone_prompt_whole(model_dir, scheduler_cls):
+    """Threshold 4096 > C = 512: a lone prompt takes one step, a prompt next to decodes gets C chunks."""
+    scheduler = _make_scheduler(
+        model_dir,
+        mixed=True,
+        long_prefill_token_threshold=4096,
+        scheduler_cls=scheduler_cls,
+    )
+    trace = _run(scheduler, {0: [("p0", 3500, 3)]}, num_steps=2)
+    assert trace[0][0] == [("p0", 0, 3500, 4096, True)]
+
+    scheduler = _make_scheduler(
+        model_dir,
+        mixed=True,
+        long_prefill_token_threshold=4096,
+        scheduler_cls=scheduler_cls,
+    )
+    arrivals = dict(_DECODES)
+    arrivals[_LONG_AT] = [("p9", 1500, 8)]
+    trace = _run(scheduler, arrivals, num_steps=_LONG_AT + 6)
+    chunks = [
+        next(r[2] for r in t[0] if r[0] == "p9")
+        for t in trace[_LONG_AT:]
+        if any(r[0] == "p9" and r[4] for r in t[0])
+    ]
+    assert chunks == [512, 512, 476]
+
+
 def test_prefill_runs_alone_when_mixed_is_off(model_dir, scheduler_cls):
     """Flag off: a prompt that arrives during decodes still hides them."""
     scheduler = _make_scheduler(model_dir, mixed=False, scheduler_cls=scheduler_cls)
@@ -469,9 +497,9 @@ def test_mixed_config_validation(model_dir):
             long_prefill_token_threshold=500,
             neuron_config={"mixed_chunk_buckets": [500]},
         )
-    with pytest.raises(ValueError, match="must equal"):
+    with pytest.raises(ValueError, match="must not exceed"):
         _make_scheduler(
-            model_dir, mixed=True, neuron_config={"mixed_chunk_buckets": [256]}
+            model_dir, mixed=True, neuron_config={"mixed_chunk_buckets": [1024]}
         )
     with pytest.raises(ValueError, match="long-prefill-token-threshold"):
         _make_scheduler(model_dir, mixed=True, long_prefill_token_threshold=0)

@@ -755,9 +755,11 @@ def resolve_mixed_chunk_buckets(
     the C + B rows then fit 1024, the MLP row tile limit. Each chunk
     after the first starts where the previous one ended, so ``C`` must also be
     a multiple of the KV block size: the segmented kernel gives wrong output
-    without an error when a chunk starts inside a block. The scheduler caps a
-    chunk at ``long_prefill_token_threshold``, so the largest bucket must
-    equal it.
+    without an error when a chunk starts inside a block. In a step with
+    running decodes the scheduler caps the chunk at the largest bucket. With no
+    decode running the prompt prefills under ``long_prefill_token_threshold``
+    alone (whole, when the budget holds it), so the largest bucket must not
+    exceed the threshold.
 
     Args:
         configured: ``neuron_config.mixed_chunk_buckets``, or None.
@@ -779,6 +781,8 @@ def resolve_mixed_chunk_buckets(
         [256, 512]
         >>> resolve_mixed_chunk_buckets([992], 992, 32, segmented=False)
         [992]
+        >>> resolve_mixed_chunk_buckets([4096], 8192, 32)
+        [4096]
     """
     if not long_prefill_token_threshold or long_prefill_token_threshold <= 0:
         raise ValueError(
@@ -807,11 +811,10 @@ def resolve_mixed_chunk_buckets(
                 f"size {block_size}. A chunk that starts inside a KV block gets "
                 "wrong segmented attention."
             )
-    if buckets[-1] != long_prefill_token_threshold:
+    if buckets[-1] > long_prefill_token_threshold:
         raise ValueError(
-            f"The largest mixed chunk bucket ({buckets[-1]}) must equal "
-            f"long_prefill_token_threshold ({long_prefill_token_threshold}), "
-            "which caps each chunk."
+            f"The largest mixed chunk bucket ({buckets[-1]}) must not exceed "
+            f"long_prefill_token_threshold ({long_prefill_token_threshold})."
         )
     return buckets
 
