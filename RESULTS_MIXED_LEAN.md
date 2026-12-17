@@ -53,6 +53,46 @@ Gates (leak bit-identical, GSM8K n=250 inside the vanilla 95% interval, long-pro
 | 8192/1024/c32 | mixed C=4096 | 933.8 / 11729.0 / 14353.9 | 40.80 | 253.6 | 258.4 | 757.6 | +1.4% |
 | 8192/1024/c32 | mixed C=4096 shared proj | 993.9 / 12780.5 / 15582.9 | 41.70 | 257.7 | 266.7 | 739.1 | -1.1% |
 
+## 8192 / 1024, ragged attention (2026-12-17)
+
+New host and arms. trn2.3xlarge, public vllm-neuron image 0.32.0.1.3.0 (SDK 2.34), TP4 LNC2, bf16,
+max_model_len 9216, **max-num-seqs 8**, block size 32, decode context buckets [4096], batch buckets
+[1, 2, 4, 8]. `vllm bench serve` random 8192/1024 `--ignore-eos`, one discarded warm pass per cell, then
+8 x concurrency prompts. One server at a time; vanilla ran last, alone.
+
+- **vanilla 0.32**: the image's own vllm-neuron, unmodified. Chunked prefill, 4096 batched tokens,
+  token buckets [1024, 2048, 4096], default segmented prefill. Its c1/c8 tok/s (97.1 / 349.7) match the
+  older vanilla rows above (97.5 / 349.1).
+- **mixed ragged C=1024** (branch `mixed-fused-attn` f27dd9e): `mixed_ragged_attention`. One
+  `ragged_attention` kernel runs the chunk rows and all decode rows in one loop between the shared
+  projections. Chunk bucket 1024 only, prior buckets [2048, 8192], 4096 batched tokens, long-prefill
+  threshold 1024. 18 mixed graphs. Every mixed graph ran under load; no recompile.
+
+| conc | arm | TTFT p90 / p99 ms | TPOT p90 / p99 ms | ITL p90 / p99 ms | E2E p90 / p99 s | out tok/s | vs vanilla |
+|---|---|---|---|---|---|---|---|
+| 1 | vanilla 0.32 | 422.7 / 423.3 | 9.90 / 9.90 | 10.03 / 12.26 | 10.55 / 10.55 | 97.1 | |
+| 1 | mixed ragged C=1024 | 1291.1 / 1291.7 | 9.33 / 9.33 | 9.47 / 11.76 | 10.83 / 10.83 | 94.6 | -2.6% |
+| 4 | vanilla 0.32 | 1588.8 / 1592.8 | 14.70 / 14.70 | 13.71 / 15.93 | 15.46 / 15.46 | 265.0 | |
+| 4 | mixed ragged C=1024 | 1278.6 / 3256.0 | 14.59 / 14.60 | 12.93 / 97.57 | 16.18 / 17.84 | 259.1 | -2.2% |
+| 8 | vanilla 0.32 | 3162.3 / 3195.8 | 22.47 / 22.50 | 19.94 / 21.85 | 23.44 / 23.45 | 349.7 | |
+| 8 | mixed ragged C=1024 | 1804.1 / 5939.2 | 21.43 / 21.45 | 17.66 / 99.66 | 23.54 / 27.62 | 358.0 | +2.4% |
+
+Readings:
+
+- Ragged mixed does not beat vanilla yet. It wins TPOT at every concurrency and tok/s at c8 (+2.4%),
+  and loses tok/s at c1 and c4 and E2E p90/p99 everywhere.
+- The loss is prefill. With chunk bucket 1024 an 8192 prompt takes 8 steps; vanilla takes 2 steps of
+  4096. At c1 that is TTFT 1291 vs 423 ms. Under load the mixed step with a 1024 chunk is about 98 ms
+  (ITL p99), so the prompt that arrives behind a running one waits longer (TTFT p99 3256 / 5939 ms).
+- The split mixed C=4096 arm above beat vanilla by +11.0% at c8 with 4096 chunks. The next ragged run
+  needs chunk bucket 4096, which also needs the runtime key-tile trip counts so the graph count stays small.
+- Greedy text parity (16 real-text prompts of 1K to 8K tokens, 128 tokens each): 2 of 16 identical to
+  vanilla, first divergence at tokens 7 to 110. Vanilla prefills in 4096 chunks and ragged in 1024
+  chunks, so bf16 sums differ; two runs of the same mixed arm also diverged from token 11 at 2 layers.
+  Text is coherent. This is not an accuracy gate; a logprob comparison is still needed.
+
+Files: `bench/final/ragged32L_f27dd9e_*`, `bench/final/vanilla32L_vn0.32.0.1.3.0_*`.
+
 ## 1024 / 512
 
 | cell (ISL/OSL/conc) | arm | TTFT p50 / p90 / p99 ms | TPOT p90 ms | ITL p99 ms | ITL max ms | tok/s | tok/s vs vanilla |

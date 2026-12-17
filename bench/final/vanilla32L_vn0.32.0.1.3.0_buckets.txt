@@ -1,0 +1,7 @@
+vllm_neuron:neff_execution_count_total{bucket_name="prefill_s1024_kv4096",model_name="NousResearch/Hermes-3-Llama-3.1-8B"} 16.0
+vllm_neuron:neff_execution_count_total{bucket_name="decode_b1",model_name="NousResearch/Hermes-3-Llama-3.1-8B"} 36924.0
+vllm_neuron:neff_execution_count_total{bucket_name="prefill_s2048_kv4096",model_name="NousResearch/Hermes-3-Llama-3.1-8B"} 16.0
+vllm_neuron:neff_execution_count_total{bucket_name="decode_b2",model_name="NousResearch/Hermes-3-Llama-3.1-8B"} 84.0
+vllm_neuron:neff_execution_count_total{bucket_name="prefill_s4096_kv4096",model_name="NousResearch/Hermes-3-Llama-3.1-8B"} 1000.0
+vllm_neuron:neff_execution_count_total{bucket_name="decode_b4",model_name="NousResearch/Hermes-3-Llama-3.1-8B"} 36980.0
+vllm_neuron:neff_execution_count_total{bucket_name="decode_b8",model_name="NousResearch/Hermes-3-Llama-3.1-8B"} 37808.0
