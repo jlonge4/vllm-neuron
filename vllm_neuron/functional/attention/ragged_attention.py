@@ -129,7 +129,6 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                         moving=kT2[0:D, c * SC : (c + 1) * SC],
                         accumulate=(g > 0),
                     )
-                yield
             qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=qrel, data=qp[s], op0=nl.subtract, operand0=float(fo * FK))
             # Masked scores: the causal bias built in place, then the scores added.
@@ -242,9 +241,10 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
 
 def _n_steps(S, G, nfolds, BS):
     """Number of yields of ``_tile_steps``."""
+    # No yield while a score tile is in PSUM: two streams' tiles would not fit.
     if G == 1:
-        return nfolds * (2 * S + BS) + S
-    return nfolds * (S * G + S + BS // (SC // P_ROWS) + G) + S
+        return nfolds * (S + BS) + S
+    return nfolds * (S + BS // (SC // P_ROWS) + G) + S
 
 
 @nki.jit
