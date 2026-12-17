@@ -63,7 +63,8 @@ def test_first_segment_never_marked():
 
 
 def _runner(prefix_flash, prior_buckets=None, segmented_variants=True,
-            max_model_len=4096, mixed_chunks=(896,), runtime_prior=False):
+            max_model_len=4096, mixed_chunks=(896,), runtime_prior=False,
+            runtime_prior_max=None):
     from vllm_neuron.vllm.worker.neuron_model_runner_v2 import NeuronModelRunnerV2
 
     r = SimpleNamespace(
@@ -72,6 +73,7 @@ def _runner(prefix_flash, prior_buckets=None, segmented_variants=True,
             prefill_prefix_flash=prefix_flash,
             prefix_prior_buckets=prior_buckets,
             prefill_runtime_prior=runtime_prior,
+            prefill_runtime_prior_max=runtime_prior_max,
             num_batched_tokens_buckets=[512, 1024],
             kv_segment_size_buckets=[1024],
             mixed_segmented_variants=segmented_variants,
@@ -87,6 +89,9 @@ def _runner(prefix_flash, prior_buckets=None, segmented_variants=True,
         "prefix_flash_enabled",
         "prefix_prior_buckets",
         "runtime_prior_segment",
+        "runtime_prior_bucket",
+        "_runtime_prior_kernel_segment",
+        "_static_prefix_prior_buckets",
         "prefix_prior_bucket",
         "prefill_segment_buckets",
         "_mixed_chunk_kv_segment_size",
@@ -225,9 +230,40 @@ def test_step_metadata_marks_runtime_prior(runtime_prior, expected):
 
     r = _runner(True, runtime_prior=runtime_prior)
     r._kv_cache_config = SimpleNamespace(kv_cache_groups=_groups())
-    meta = NeuronModelRunnerV2._build_step_attention_metadata(r, _mixed_model_input(896))
+    meta = NeuronModelRunnerV2._build_step_attention_metadata(r, _mixed_model_input(4096))
     chunk = meta["layers.0.self_attn"]["mixed_chunk"]["layers.0.self_attn"]
     assert chunk.get("runtime_prior_segment") == expected
+
+
+def test_runtime_prior_max_keeps_static_buckets_above_it():
+    r = _runner(True, max_model_len=9216, mixed_chunks=(1024,), runtime_prior=True,
+                runtime_prior_max=4000)
+    # Runtime bucket 4096 (4000 rounded to the segment), then the static
+    # doubling buckets above it.
+    assert r.prefix_prior_buckets() == [4096, 8192, 9216]
+    assert r.runtime_prior_bucket() == 4096
+    for cached, bucket in ((0, 4096), (32, 4096), (4096, 4096), (4128, 8192), (9184, 9216)):
+        assert r._mixed_chunk_kv_segment_size(cached, True) == bucket
+    # Only the runtime bucket runs the runtime kernel.
+    assert r.runtime_prior_segment(4096) == 1024
+    assert r.runtime_prior_segment(8192) == 0
+    assert r.runtime_prior_segment(9216) == 0
+    # Explicit static buckets: the ones above the runtime bucket stay.
+    r = _runner(True, prior_buckets=[2048, 4096, 9216], max_model_len=9216,
+                mixed_chunks=(1024,), runtime_prior=True, runtime_prior_max=4096)
+    assert r.prefix_prior_buckets() == [4096, 9216]
+    # A cap at or above max_model_len gives the one runtime bucket.
+    r = _runner(True, max_model_len=9216, mixed_chunks=(1024,), runtime_prior=True,
+                runtime_prior_max=20000)
+    assert r.prefix_prior_buckets() == [9216]
+    assert r.runtime_prior_segment(9216) == 1024
+
+
+def test_runtime_prior_max_mixed_graphs():
+    on = _runner(True, max_model_len=9216, mixed_chunks=(1024,), runtime_prior=True,
+                 runtime_prior_max=4096)
+    # Per decode target: first segment + runtime 4096 + static 8192, 9216.
+    assert len(_worker(on)[1]._mixed_compile_targets(_worker(on)[0])) == 2 * 4
 
 
 def test_runtime_prior_config_validation():
@@ -238,6 +274,14 @@ def test_runtime_prior_config_validation():
     with pytest.raises(TypeError):
         NeuronConfig(prefill_prefix_flash=True, prefill_runtime_prior=1)
     assert NeuronConfig(prefill_prefix_flash=True, prefill_runtime_prior=True).prefill_runtime_prior
+    with pytest.raises(ValueError):
+        NeuronConfig(prefill_prefix_flash=True, prefill_runtime_prior_max=4096)
+    with pytest.raises(ValueError):
+        NeuronConfig(prefill_prefix_flash=True, prefill_runtime_prior=True,
+                     prefill_runtime_prior_max=0)
+    assert NeuronConfig(
+        prefill_prefix_flash=True, prefill_runtime_prior=True, prefill_runtime_prior_max=4096
+    ).prefill_runtime_prior_max == 4096
 
 
 def test_mixed_compile_targets_with_explicit_prior_buckets():
