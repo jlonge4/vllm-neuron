@@ -33,8 +33,12 @@ SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 P_ROWS = 128  # query rows per tile
 
 
-def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
+def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
     """Attention of tile ``w``: ``S`` sub-tiles of 128 query rows sharing KV loads.
+
+    A generator: it yields between steps (``_n_steps`` of them) so the
+    kernel can interleave the instructions of a DMA-bound decode tile with
+    those of compute-bound chunk tiles in program order.
 
     Each sub-tile has ``G`` groups of ``128 / G`` rows; group ``g`` of every
     sub-tile attends to the same KV (its own block table). A chunk tile is
@@ -125,6 +129,7 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
                         moving=kT2[0:D, c * SC : (c + 1) * SC],
                         accumulate=(g > 0),
                     )
+                yield
             qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=qrel, data=qp[s], op0=nl.subtract, operand0=float(fo * FK))
             bias = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
@@ -139,6 +144,7 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
                 dst=ps, op=nl.exp, data=sm, reduce_op=nl.add, reduce_res=l_all[s][0:P_ROWS, fo : fo + 1], bias=negm
             )
             p.append(ps)
+            yield
 
         # pT column t * W + s * 128 + row: P^T of offset t, all sub-tiles side by side.
         pT = nl.ndarray((NBF, BS * W), dtype=v_blk.dtype, buffer=nl.sbuf)
@@ -151,6 +157,7 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
                     data=p[s][0:P_ROWS, t * NBF : (t + 1) * NBF],
                 )
             nisa.tensor_copy(dst=pT[0:NBF, j0 * P_ROWS : (j0 + TB) * P_ROWS], src=pT_ps)
+            yield
         # PV, transposed: O^T_f[:, group cols] = V_g[:, t] contracted with P^T[:, t, group cols].
         o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
         for g in range(G):
@@ -167,6 +174,7 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
                     moving=pT[0:NBF, t * W + g * rw : t * W + (g + 1) * rw],
                     accumulate=(t > 0),
                 )
+            yield
         nisa.tensor_copy(dst=oT_all[0:D, fo * W : (fo + 1) * W], src=o_ps)
 
     for s in range(S):
@@ -202,6 +210,13 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
             dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qidx[s], indirect_dim=0),
             src=o,
         )
+        yield
+
+
+def _n_steps(S, G, nfolds, BS):
+    """Number of yields of ``_tile_steps``."""
+    return nfolds * (S * G + S + BS * S // (SC // P_ROWS) + G) + S
+
 
 @nki.jit
 def ragged_attention_kernel(
@@ -223,7 +238,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
@@ -258,9 +273,24 @@ def ragged_attention_kernel(
     for nbf in sorted({chunk_nbf, dec_nbf}):
         keypos[nbf] = nl.ndarray((P_ROWS, bs * nbf), dtype=nl.float32, buffer=nl.sbuf)
         nisa.iota(dst=keypos[nbf], pattern=[[1, bs], [bs, nbf]], offset=0, channel_multiplier=0)
+    # This core's tiles in two streams, decode and chunk, advanced in
+    # proportion so decode KV DMA runs under chunk compute.
+    streams = [[], []]
     for i, (w, S, G, nf, nbf, qr, qps, kvr) in enumerate(tiles):
         if i % num_shard == shard_id:
-            _process_tile(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf])
+            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf])
+            streams[int(G > 1)].append((gen, _n_steps(S, G, nf, bs)))
+    total = [sum(n for _, n in st) for st in streams]
+    done = [0, 0]
+    while any(streams):
+        live = [k for k in (0, 1) if streams[k]]
+        k = min(live, key=lambda k: done[k] / total[k])
+        gen, _ = streams[k][0]
+        try:
+            next(gen)
+            done[k] += 1
+        except StopIteration:
+            streams[k].pop(0)
     return out_flat
 
 
