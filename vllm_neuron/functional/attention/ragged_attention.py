@@ -29,9 +29,13 @@ KT = 128  # keys per KV tile
 NEG = -30000.0
 
 
-def _process_item(w, M, ntiles, q_flat, k_flat, v_flat, qrows, qpos, kvrows, out_flat):
+def _process_item(w, M, ntiles, q_flat, k_flat, v_flat, qrows, qpos, kvblk, block_size, out_flat):
     """Attention of work item ``w`` (``M`` rows, ``ntiles`` KV tiles)."""
     D = q_flat.shape[1]
+    bpt = KT // block_size  # blocks per KV tile
+    nblk = ntiles * bpt
+    blk = nl.ndarray((1, nblk), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=blk, src=kvblk[w : w + 1, 0:nblk])
     qidx = nl.ndarray((M, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=qidx, src=qrows[w * M : (w + 1) * M, 0:1])
     qp = nl.ndarray((M, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -54,19 +58,21 @@ def _process_item(w, M, ntiles, q_flat, k_flat, v_flat, qrows, qpos, kvrows, out
     nisa.memset(dst=acc, value=0.0)
 
     for j in range(ntiles):
-        kidx = nl.ndarray((KT, 1), dtype=nl.int32, buffer=nl.sbuf)
-        base = (w * ntiles + j) * KT
-        nisa.dma_copy(dst=kidx, src=kvrows[base : base + KT, 0:1])
+        # K/V of this tile: one contiguous hardware DMA per 32-token block.
         k_sb = nl.ndarray((KT, D), dtype=k_flat.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(
-            dst=k_sb,
-            src=k_flat.ap(pattern=[[D, KT], [1, D]], offset=0, vector_offset=kidx, indirect_dim=0),
-        )
         v_sb = nl.ndarray((KT, D), dtype=v_flat.dtype, buffer=nl.sbuf)
-        nisa.dma_copy(
-            dst=v_sb,
-            src=v_flat.ap(pattern=[[D, KT], [1, D]], offset=0, vector_offset=kidx, indirect_dim=0),
-        )
+        for b in range(bpt):
+            row = blk.ap(pattern=[[nblk, 1], [1, 1]], offset=j * bpt + b)
+            nisa.dma_copy(
+                dst=k_sb[b * block_size : (b + 1) * block_size, 0:D],
+                src=k_flat.ap(pattern=[[D, block_size], [1, D]], offset=0, scalar_offset=row),
+                dge_mode=nisa.dge_mode.hwdge,
+            )
+            nisa.dma_copy(
+                dst=v_sb[b * block_size : (b + 1) * block_size, 0:D],
+                src=v_flat.ap(pattern=[[D, block_size], [1, D]], offset=0, scalar_offset=row),
+                dge_mode=nisa.dge_mode.hwdge,
+            )
         kT_ps = nl.ndarray((D, KT), dtype=k_flat.dtype, buffer=nl.psum)
         nisa.nc_transpose(dst=kT_ps, data=k_sb)
         kT = nl.ndarray((D, KT), dtype=k_flat.dtype, buffer=nl.sbuf)
@@ -122,10 +128,10 @@ def ragged_attention_kernel(
     v_cache,
     chunk_qrows,
     chunk_qpos,
-    chunk_kvrows,
+    chunk_kvblk,
     dec_qrows,
     dec_qpos,
-    dec_kvrows,
+    dec_kvblk,
     n_chunk_items: int,
     chunk_tiles: int,
     n_dec_items: int,
@@ -140,10 +146,10 @@ def ragged_attention_kernel(
         k_cache, v_cache: ``[num_blocks, Nkv, block_size, D]`` paged caches.
         chunk_qrows, chunk_qpos: ``[n_chunk_items * 128, 1]`` q row index
             (int32) and position (fp32) of each chunk item slot.
-        chunk_kvrows: ``[n_chunk_items * chunk_tiles * 128, 1]`` int32 cache
-            rows (``(block * Nkv + kv_head) * block_size + offset``) of each
-            item's keys in position order.
-        dec_qrows, dec_qpos, dec_kvrows: the same for the decode items
+        chunk_kvblk: ``[n_chunk_items, chunk_tiles * 128 / block_size]``
+            int32 first cache row (``(block * Nkv + kv_head) * block_size``)
+            of each of an item's KV blocks, in position order.
+        dec_qrows, dec_qpos, dec_kvblk: the same for the decode items
             (``dec_rows`` rows each, ``dec_tiles`` KV tiles).
 
     Returns:
@@ -154,11 +160,12 @@ def ragged_attention_kernel(
     k_flat = k_cache.reshape((k_cache.shape[0] * k_cache.shape[1] * k_cache.shape[2], D))
     v_flat = v_cache.reshape((v_cache.shape[0] * v_cache.shape[1] * v_cache.shape[2], D))
     out_flat = nl.ndarray((R, D), dtype=q_flat.dtype, buffer=nl.shared_hbm)
-    items = [(w, 128, chunk_tiles, chunk_qrows, chunk_qpos, chunk_kvrows) for w in range(n_chunk_items)]
-    items += [(w, dec_rows, dec_tiles, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_items)]
-    for i, (w, M, nt, qr, qps, kvr) in enumerate(items):
+    bs = k_cache.shape[2]
+    items = [(w, 128, chunk_tiles, chunk_qrows, chunk_qpos, chunk_kvblk) for w in range(n_chunk_items)]
+    items += [(w, dec_rows, dec_tiles, dec_qrows, dec_qpos, dec_kvblk) for w in range(n_dec_items)]
+    for i, (w, M, nt, qr, qps, kvb) in enumerate(items):
         if i % num_shard == shard_id:
-            _process_item(w, M, nt, q_flat, k_flat, v_flat, qr, qps, kvr, out_flat)
+            _process_item(w, M, nt, q_flat, k_flat, v_flat, qr, qps, kvb, bs, out_flat)
     return out_flat
 
 
@@ -174,10 +181,12 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
     big = float(1 << 24)  # spare slots attend everything; their output is discarded
 
     def kv_rows(bt_row, n, kvh, ntiles):
-        t = np.arange(ntiles * KT)
-        rows = (bt_row[np.minimum(t, max(n - 1, 0)) // block_size].astype(np.int64) * nkv + kvh) * block_size + t % block_size
-        rows[t >= n] = (int(bt_row[0]) * nkv + kvh) * block_size  # in-bounds row; masked by position
-        return rows.astype(np.int32)
+        # First cache row of each KV block; blocks past the context repeat the
+        # first block (in bounds, masked by position).
+        nb = ntiles * KT // block_size
+        used = -(-n // block_size)
+        b = np.where(np.arange(nb) < used, bt_row[np.minimum(np.arange(nb), max(used - 1, 0))], bt_row[0])
+        return ((b.astype(np.int64) * nkv + kvh) * block_size).astype(np.int32)
 
     nct = -(-C // 128)
     chunk_tiles = -(-(prior + C) // KT)
@@ -197,7 +206,7 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
             dkv.append(kv_rows(dec_block_tables[b], int(dec_positions[b]) + 1, kvh, dec_tiles))
     col = lambda xs, dt: np.concatenate(xs).astype(dt).reshape(-1, 1)
     return dict(
-        chunk_qrows=col(cq, np.int32), chunk_qpos=col(cp, np.float32), chunk_kvrows=col(ckv, np.int32),
-        dec_qrows=col(dq, np.int32), dec_qpos=col(dp, np.float32), dec_kvrows=col(dkv, np.int32),
+        chunk_qrows=col(cq, np.int32), chunk_qpos=col(cp, np.float32), chunk_kvblk=np.stack(ckv),
+        dec_qrows=col(dq, np.int32), dec_qpos=col(dp, np.float32), dec_kvblk=np.stack(dkv),
         n_chunk_items=len(cq), chunk_tiles=chunk_tiles, n_dec_items=len(dq), dec_rows=g, dec_tiles=dec_tiles,
     )
