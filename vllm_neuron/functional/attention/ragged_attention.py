@@ -132,10 +132,10 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                 yield
             qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=qrel, data=qp[s], op0=nl.subtract, operand0=float(fo * FK))
-            bias = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=bias, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
+            # Masked scores: the causal bias built in place, then the scores added.
             sm = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=sm, data1=s_ps, data2=bias, op=nl.add)
+            nisa.tensor_scalar(dst=sm, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
+            nisa.tensor_tensor(dst=sm, data1=s_ps, data2=sm, op=nl.add)
             nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, fo : fo + 1], op=nl.maximum, data=sm, axis=(1,))
             negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, fo : fo + 1], op0=nl.multiply, operand0=-1.0)
@@ -146,35 +146,62 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
             p.append(ps)
             yield
 
-        # pT column t * W + s * 128 + row: P^T of offset t, all sub-tiles side by side.
-        pT = nl.ndarray((NBF, BS * W), dtype=v_blk.dtype, buffer=nl.sbuf)
-        for j0 in range(0, BS * S, TB):
-            pT_ps = nl.ndarray((NBF, TB * P_ROWS), dtype=v_blk.dtype, buffer=nl.psum)
-            for jj in range(TB):
-                t, s = divmod(j0 + jj, S)
-                nisa.nc_transpose(
-                    dst=pT_ps[0:NBF, jj * P_ROWS : (jj + 1) * P_ROWS],
-                    data=p[s][0:P_ROWS, t * NBF : (t + 1) * NBF],
-                )
-            nisa.tensor_copy(dst=pT[0:NBF, j0 * P_ROWS : (j0 + TB) * P_ROWS], src=pT_ps)
-            yield
-        # PV, transposed: O^T_f[:, group cols] = V_g[:, t] contracted with P^T[:, t, group cols].
         o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
-        for g in range(G):
-            bidx = blocks(g, fo)
+        if G == 1:
+            # One KV group: per offset t, transpose P of all sub-tiles into one
+            # [NBF, W] P^T slice and run its PV matmul (no full P^T buffer).
+            bidx = blocks(0, fo)
             v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
             nisa.dma_copy(
                 dst=v_sb,
                 src=v_blk.ap(pattern=[[BS * D, NBF], [1, BS * D]], offset=0, vector_offset=bidx, indirect_dim=0),
             )
             for t in range(BS):
+                pT_ps = nl.ndarray((NBF, W), dtype=v_blk.dtype, buffer=nl.psum)
+                for s in range(S):
+                    nisa.nc_transpose(
+                        dst=pT_ps[0:NBF, s * P_ROWS : (s + 1) * P_ROWS],
+                        data=p[s][0:P_ROWS, t * NBF : (t + 1) * NBF],
+                    )
+                pT_t = nl.ndarray((NBF, W), dtype=v_blk.dtype, buffer=nl.sbuf)
+                nisa.tensor_copy(dst=pT_t, src=pT_ps)
                 nisa.nc_matmul(
-                    dst=o_ps[0:D, g * rw : (g + 1) * rw],
+                    dst=o_ps,
                     stationary=v_sb[0:NBF, t * D : (t + 1) * D],
-                    moving=pT[0:NBF, t * W + g * rw : t * W + (g + 1) * rw],
+                    moving=pT_t,
                     accumulate=(t > 0),
                 )
-            yield
+                yield
+        else:
+            # pT column t * W + row: P^T of offset t (S == 1); TB transposes
+            # share one PSUM tile and one copy.
+            pT = nl.ndarray((NBF, BS * W), dtype=v_blk.dtype, buffer=nl.sbuf)
+            for j0 in range(0, BS, TB):
+                pT_ps = nl.ndarray((NBF, TB * P_ROWS), dtype=v_blk.dtype, buffer=nl.psum)
+                for jj in range(TB):
+                    t = j0 + jj
+                    nisa.nc_transpose(
+                        dst=pT_ps[0:NBF, jj * P_ROWS : (jj + 1) * P_ROWS],
+                        data=p[0][0:P_ROWS, t * NBF : (t + 1) * NBF],
+                    )
+                nisa.tensor_copy(dst=pT[0:NBF, j0 * P_ROWS : (j0 + TB) * P_ROWS], src=pT_ps)
+                yield
+            # PV, transposed: O^T_f[:, group cols] = V_g[:, t] contracted with P^T[:, t, group cols].
+            for g in range(G):
+                bidx = blocks(g, fo)
+                v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
+                nisa.dma_copy(
+                    dst=v_sb,
+                    src=v_blk.ap(pattern=[[BS * D, NBF], [1, BS * D]], offset=0, vector_offset=bidx, indirect_dim=0),
+                )
+                for t in range(BS):
+                    nisa.nc_matmul(
+                        dst=o_ps[0:D, g * rw : (g + 1) * rw],
+                        stationary=v_sb[0:NBF, t * D : (t + 1) * D],
+                        moving=pT[0:NBF, t * W + g * rw : t * W + (g + 1) * rw],
+                        accumulate=(t > 0),
+                    )
+                yield
         nisa.tensor_copy(dst=oT_all[0:D, fo * W : (fo + 1) * W], src=o_ps)
 
     for s in range(S):
@@ -215,7 +242,9 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
 
 def _n_steps(S, G, nfolds, BS):
     """Number of yields of ``_tile_steps``."""
-    return nfolds * (S * G + S + BS * S // (SC // P_ROWS) + G) + S
+    if G == 1:
+        return nfolds * (2 * S + BS) + S
+    return nfolds * (S * G + S + BS // (SC // P_ROWS) + G) + S
 
 
 @nki.jit
