@@ -33,7 +33,7 @@ SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 P_ROWS = 128  # query rows per tile
 
 
-def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos, outs):
+def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
     """Attention of tile ``w``: ``S`` sub-tiles of 128 query rows sharing KV loads.
 
     A generator: it yields between steps (``_n_steps`` of them) so the
@@ -232,9 +232,10 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                 nisa.tensor_tensor(dst=acc, data1=acc, data2=term, op=nl.add)
         o = nl.ndarray((P_ROWS, D), dtype=out_flat.dtype, buffer=nl.sbuf)
         nisa.tensor_copy(dst=o, src=acc)
-        # The row scatter is issued after all tiles (``outs``): on the one
-        # in-order DMA queue it would wait for this tile and block KV loads.
-        outs.append((o, qidx[s]))
+        nisa.dma_copy(
+            dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qidx[s], indirect_dim=0),
+            src=o,
+        )
         yield
 
 
@@ -266,7 +267,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, scatters last).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
@@ -304,10 +305,9 @@ def ragged_attention_kernel(
     # This core's tiles in two streams, decode and chunk, advanced in
     # proportion so decode KV DMA runs under chunk compute.
     streams = [[], []]
-    outs = []
     for i, (w, S, G, nf, nbf, qr, qps, kvr) in enumerate(tiles):
         if i % num_shard == shard_id:
-            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf], outs)
+            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf])
             streams[int(G > 1)].append((gen, _n_steps(S, G, nf, bs)))
     total = [sum(n for _, n in st) for st in streams]
     done = [0, 0]
@@ -320,11 +320,6 @@ def ragged_attention_kernel(
             done[k] += 1
         except StopIteration:
             streams[k].pop(0)
-    for o, qi in outs:
-        nisa.dma_copy(
-            dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qi, indirect_dim=0),
-            src=o,
-        )
     return out_flat
 
 
