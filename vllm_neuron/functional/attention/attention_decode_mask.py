@@ -750,10 +750,12 @@ def padded_decode_context(
     context.
 
     With per-row live KV (``live_rows``, ``row_context_lens``) the context is
-    padded to the next multiple of 1024 or 2048 tokens that gives 8-token
-    blocks instead: the kernel then keeps DMA-transposed K and still runs
-    1024-token flash tiles, so each row stops within 1024 tokens of its own
-    context. A row never reads the padding.
+    padded to the next multiple of 2048 tokens (then 1024) that gives blocks
+    of at least 8 tokens, even when ``s_ctx`` already does: the kernel then
+    runs 2048-token flash tiles, so each row stops within 2048 tokens of its
+    own context. On trn2 at B=32 in a 9216 bucket that ran 615 us against
+    790 us at 1024-token tiles (and 670 us at 4096). A row never reads the
+    padding.
 
     Returns:
         The context in tokens: ``s_ctx`` when its resized block length is
@@ -766,13 +768,13 @@ def padded_decode_context(
     def blk(s):
         return _resize_block_len(block_size, bs, q_heads, 1, s, kv_heads)
 
-    if blk(s_ctx) >= 8:
-        return s_ctx
     if live_rows:
-        for unit in (1024, 2048):
+        for unit in (2048, 1024):
             padded = -(-s_ctx // unit) * unit
             if blk(padded) >= 8:
                 return padded
+    if blk(s_ctx) >= 8:
+        return s_ctx
     unit = 128 * block_size
     padded = -(-s_ctx // unit) * unit
     if live and padded > 8192:
@@ -816,3 +818,16 @@ def live_rows_order(row_lens: Tensor) -> tuple[Tensor, Tensor]:
     dest = (rank % 2) * half + rank // 2
     order = ((dest[None, :] == idx[:, None]).to(torch.int64) * idx[None, :]).sum(dim=1)
     return order, dest
+
+
+def live_rows_pays(bs: int, q_heads: int) -> bool:
+    """Whether per-row live KV (``decode_live_kv_rows``) runs for a decode batch.
+
+    Only where the decode kernel shards the batch over the two LNC2 cores
+    (``bs * q_heads >= 128``, q_heads per rank). With fewer rows the kernel
+    shards the context instead and one batch tile covers every row; on trn2
+    the dynamic per-row loop then cost more than it saved (B=8 in a 10240
+    context: 369 us against 321 us for the stock kernel), so those batches
+    keep the stock decode.
+    """
+    return get_logical_nc_config() == 2 and bs * q_heads >= 128
