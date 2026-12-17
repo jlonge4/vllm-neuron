@@ -6,9 +6,12 @@ shapes of Llama-3.1-8B at TP4 (8 Q heads, 2 KV heads, head_dim 128 per rank,
 here at TP2) and runs the Neuron LlamaForCausalLM on 2 CPU ranks. The paged
 KV cache of every layer is filled with the same random values in each arm.
 One decode step then runs for rows of very different lengths in a 9216-token
-context bucket: 40, 1000, 9000 and 3000 prior tokens, and one padded row.
+context bucket: 40, 1000, 9000 and 3000 prior tokens, one row whose window
+is full (9215 prior tokens, so the active token takes the last slot of the
+bucket), and one padded row.
 
-The reference arm is the stock decode step (pre-generated mask, whole bucket).
+The reference arm is the stock decode step (pre-generated mask, whole bucket)
+on the torch fallback.
 The rows arm sets decode_live_kv_rows: the decode kernel masks from the
 positions and each row stops at its own live context. Both arms run with and
 without decode_pad_block_table. The logits of every live row and every
@@ -17,8 +20,8 @@ written KV row must match.
 Run with (Linux x86_64, Neuron packages installed, no device needed):
     VLLM_NEURON_CPU_MODE=1 pytest \
         test/unit/mixed_batching/test_cpu_llama_decode_live_rows.py -v
-Add NKI_SIMULATOR=1 to run the decode kernel in the NKI simulator instead of
-the torch fallback (slow).
+The kernel itself is checked at these shapes by NKI simulation outside this
+test (the multi-rank harness cannot run the simulator).
 """
 
 import importlib.util
@@ -41,8 +44,9 @@ BLOCK_SIZE = 32
 MAX_MODEL_LEN = 9216
 WIDTH = MAX_MODEL_LEN // BLOCK_SIZE
 NUM_LAYERS = 2
-# Prior tokens of each decode row; None is a padded row.
-PRIORS = [40, 1000, 9000, 3000, None]
+# Prior tokens of each decode row; None is a padded row. MAX_MODEL_LEN - 1 is a
+# full window: its live context is the whole bucket.
+PRIORS = [40, 1000, 9000, 3000, MAX_MODEL_LEN - 1, None]
 NUM_ROWS = 8  # decode row bucket
 
 
@@ -181,14 +185,29 @@ def _decode_inputs():
     return input_ids, positions, metadata, torch.arange(NUM_ROWS)
 
 
-def _run_arm(checkpoint, rows, pad):
+def _run_arm(checkpoint, rows, pad, torch_reference=False):
+    import os
+
     from vllm_neuron.utils.executor import MPExecutor
 
-    executor = MPExecutor(
-        world_size=WORLD_SIZE,
-        model_load=partial(_Harness, checkpoint, rows, pad),
-        device="cpu",
-    )
+    # The reference arm always runs the torch fallback (the rank processes read
+    # NKI_SIMULATOR when they start): it attends every live prior token plus the
+    # active token by construction, so a kernel that dropped a prior slot of a
+    # full window would not match it even if the stock kernel dropped it too.
+    saved = os.environ.get("NKI_SIMULATOR")
+    if torch_reference:
+        os.environ["NKI_SIMULATOR"] = "0"
+    try:
+        executor = MPExecutor(
+            world_size=WORLD_SIZE,
+            model_load=partial(_Harness, checkpoint, rows, pad),
+            device="cpu",
+        )
+    finally:
+        if saved is None:
+            os.environ.pop("NKI_SIMULATOR", None)
+        else:
+            os.environ["NKI_SIMULATOR"] = saved
     try:
         executor.dispatch("run", *_decode_inputs())
         logits = executor.collect(timeout=1800)
@@ -207,7 +226,9 @@ def test_decode_live_rows_equals_stock_decode(tiny_checkpoint, pad):
     if not envs.VLLM_NEURON_CPU_MODE:
         pytest.skip("runs the CPU fallback paths (VLLM_NEURON_CPU_MODE=1)")
 
-    ref_logits, ref_caches = _run_arm(tiny_checkpoint, rows=False, pad=pad)
+    ref_logits, ref_caches = _run_arm(
+        tiny_checkpoint, rows=False, pad=pad, torch_reference=True
+    )
     got_logits, got_caches = _run_arm(tiny_checkpoint, rows=True, pad=pad)
 
     for rank in range(WORLD_SIZE):
