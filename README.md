@@ -20,9 +20,7 @@ image with the same token budget.
 | 8 | vanilla | 3162 | 22.47 | 21.9 | 23.44 | 349.7 |
 | 8 | ragged mixed | 1804 | 21.43 | 99.7 | 23.54 | 358.0 (+2.4%) |
 
-Decode (TPOT) is faster at every concurrency. Prefill is slower: 1024-token chunks take 8 steps for an
-8192 prompt where vanilla takes 2. A run with 4096-token chunks is next. Kernel timings vs the split
-kernels: `TACTICS.md`. Full tables and files: `RESULTS_MIXED_LEAN.md`.
+Kernel timings vs the split kernels: `TACTICS.md`. Full tables and files: `RESULTS_MIXED_LEAN.md`.
 
 The vLLM Neuron plugin is the recommended serving solution for large language models on AWS Trainium. It extends [vLLM](https://docs.vllm.ai/) with a Neuron backend, providing the same vLLM APIs and configuration you are already familiar with.
 
