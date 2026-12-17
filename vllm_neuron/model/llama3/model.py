@@ -446,6 +446,10 @@ class LlamaAttention(nn.Module):
             config.neuron_config
             and getattr(config.neuron_config, "mixed_decode_live_kv", False)
         )
+        self.decode_pad_block_table = bool(
+            config.neuron_config
+            and getattr(config.neuron_config, "decode_pad_block_table", False)
+        )
         from vllm_neuron.parallel.neuron_parallel_state import (
             get_neuron_attention_dp_group,
             get_neuron_attention_dp_rank,
@@ -1330,6 +1334,29 @@ class LlamaAttention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
         S_ctx = max_blocks_per_seq * block_size
         nkh = self.num_key_value_heads_per_rank
+        if (
+            self.decode_pad_block_table
+            and self.dcp_size == 1
+            and self.attention_dp_size == 1
+            and self.k_cache.dtype == torch.bfloat16
+        ):
+            # Few decode rows at a long context: pad the table with -1 so the
+            # kernel keeps full KV blocks (DMA transpose of K, see
+            # padded_decode_context).
+            S_pad = NF.padded_decode_context(
+                S_ctx,
+                block_size,
+                live_kv,
+                B_local,
+                self.num_q_heads_after_a2a,
+                NF.cache_kv_heads(self.v_cache),
+            )
+            if S_pad > S_ctx:
+                pad = block_table.new_full(
+                    (B_local, (S_pad - S_ctx) // block_size), -1
+                )
+                block_table = torch.cat([block_table, pad], dim=-1)
+                S_ctx = S_pad
 
         X = hidden_states.view(B, S_decode, hidden)
 

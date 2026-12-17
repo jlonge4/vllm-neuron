@@ -247,6 +247,10 @@ class NeuronConfig:
     # segmented graph stays for chunks after a cached prefix. This is the rule
     # a mixed step uses for its chunk. Off by default: one more graph per
     # prefill bucket.
+    # Pad the decode block table with -1 (to a multiple of 128 blocks) when the
+    # decode kernel would otherwise shrink KV blocks below 8 tokens and
+    # transpose K on the tensor engine (few decode rows at a long context).
+    decode_pad_block_table: bool = False
     prefill_first_segment_flash: bool = False
     # With segmented prefill on, run a prefill chunk after a cached prefix as
     # one attention_cte pass over the prefix (gathered from the paged cache)
@@ -359,6 +363,7 @@ class NeuronConfig:
             mixed_segmented_variants=config_dict.get("mixed_segmented_variants", True),
             mixed_shared_projections=config_dict.get("mixed_shared_projections", False),
             mixed_decode_live_kv=config_dict.get("mixed_decode_live_kv", False),
+            decode_pad_block_table=config_dict.get("decode_pad_block_table", False),
             mixed_sequence_parallel=config_dict.get("mixed_sequence_parallel", False),
             prefill_first_segment_flash=config_dict.get(
                 "prefill_first_segment_flash", False
@@ -440,6 +445,11 @@ class NeuronConfig:
             raise TypeError(
                 "mixed_shared_projections must be a boolean, got "
                 f"{self.mixed_shared_projections!r}"
+            )
+        if not isinstance(self.decode_pad_block_table, bool):
+            raise TypeError(
+                "decode_pad_block_table must be a boolean, got "
+                f"{self.decode_pad_block_table!r}"
             )
         if not isinstance(self.mixed_decode_live_kv, bool):
             raise TypeError(

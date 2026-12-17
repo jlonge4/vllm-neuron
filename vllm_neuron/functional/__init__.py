@@ -92,6 +92,7 @@ __all__ = [
     "gpt_oss_mega_decode",
     "gpt_oss_spec_mega_decode",
     "gen_attention_decode_mask",
+    "padded_decode_context",
     "get_group_slice_indices",
     "get_local_expert_affinities",
     "hierarchical_all2all_combine_reduce",

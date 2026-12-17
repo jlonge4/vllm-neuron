@@ -725,3 +725,44 @@ def _torch_gen_attention_decode_mask_impl(
         mask[lin_idx, :, :, :] = active_mask[k, :, :, :]
 
     return mask
+
+
+def padded_decode_context(
+    s_ctx: int,
+    block_size: int,
+    live: bool,
+    bs: int,
+    q_heads: int,
+    kv_heads: int,
+) -> int:
+    """Decode context to read, padded when that keeps the decode kernel on
+    DMA-transposed K.
+
+    ``attention_tkg`` needs a multiple of 128 blocks per row (per s_prior
+    shard). With fewer it shrinks the block length, and below 8 tokens per
+    block it transposes K on the tensor engine, one 128-token tile at a time
+    (a 9216-token context at 8 decode rows runs as 4-token blocks). Rounding
+    the context up to a multiple of ``128 * block_size`` keeps the block length
+    and K is transposed by DMA. With live KV (``max_context_len``) the padded
+    context is also rounded to the 8192-token flash tile above 8192. The extra
+    blocks are -1 in the table and masked like any position past a row's
+    context.
+
+    Returns:
+        The context in tokens: ``s_ctx`` when its resized block length is
+        already at least 8, or when padding does not reach 8.
+
+    >>> padded_decode_context(2048, 32, False, 8, 8, 2) >= 2048
+    True
+    """
+
+    def blk(s):
+        return _resize_block_len(block_size, bs, q_heads, 1, s, kv_heads)
+
+    if blk(s_ctx) >= 8:
+        return s_ctx
+    unit = 128 * block_size
+    padded = -(-s_ctx // unit) * unit
+    if live and padded > 8192:
+        padded = -(-padded // 8192) * 8192
+    return padded if blk(padded) >= 8 else s_ctx
