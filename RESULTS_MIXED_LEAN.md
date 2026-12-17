@@ -81,8 +81,8 @@ Readings:
 
 - Ragged mixed does not beat vanilla yet. It wins TPOT at every concurrency and tok/s at c8 (+2.4%),
   and loses tok/s at c1 and c4 and E2E p90/p99 everywhere.
-- The loss is prefill. With chunk bucket 1024 an 8192 prompt takes 8 steps; vanilla takes 2 steps of
-  4096. At c1 that is TTFT 1291 vs 423 ms. Under load the mixed step with a 1024 chunk is about 98 ms
+- The loss is prefill. A lone prompt takes 4096-token steps as in vanilla, but each step is about 3x
+  slower (TTFT 1291 vs 423 ms at c1). Under load the mixed step with a 1024 chunk is about 98 ms
   (ITL p99), so the prompt that arrives behind a running one waits longer (TTFT p99 3256 / 5939 ms).
 - The split mixed C=4096 arm above beat vanilla by +11.0% at c8 with 4096 chunks. The next ragged run
   needs chunk bucket 4096, which also needs the runtime key-tile trip counts so the graph count stays small.
@@ -92,6 +92,25 @@ Readings:
   Text is coherent. This is not an accuracy gate; a logprob comparison is still needed.
 
 Files: `bench/final/ragged32L_f27dd9e_*`, `bench/final/vanilla32L_vn0.32.0.1.3.0_*`.
+
+Second ragged run, **mixed ragged C=4096**: same code, chunk bucket 4096, 4224 batched tokens (a 4096 chunk
+next to 8 decodes), long-prefill threshold 4096, prior buckets [4096, 8192], token buckets
+[1024, 2048, 4096, 4224]. 18 mixed graphs; every one ran under load; no recompile.
+
+| conc | arm | TTFT p90 / p99 ms | TPOT p90 / p99 ms | ITL p90 / p99 ms | E2E p90 / p99 s | out tok/s | vs vanilla |
+|---|---|---|---|---|---|---|---|
+| 1 | mixed ragged C=4096 | 1358.7 / 1359.2 | 9.31 / 9.31 | 9.45 / 11.73 | 10.88 / 10.88 | 94.1 | -3.1% |
+| 4 | mixed ragged C=4096 | 1526.8 / 2727.4 | 14.14 / 14.15 | 12.89 / 15.19 | 15.78 / 16.24 | 270.7 | +2.1% |
+| 8 | mixed ragged C=4096 | 1719.0 / 4600.9 | 20.61 / 20.63 | 17.55 / 220.93 | 22.47 / 24.95 | 376.0 | +7.5% |
+
+- C=4096 beats vanilla tok/s at c4 and c8 and TPOT at every concurrency; E2E p90 at c8 is 22.47 vs
+  23.44 s. E2E p99 at c4/c8 and ITL p99 at c8 (221 ms, a decode token in a 4096-chunk step) are worse.
+- c1 loses on prefill speed, not chunking: a lone prompt takes 4096-token steps as in vanilla (bucket
+  counts), and a lone 4096-token prompt has TTFT 638 ms (one step, no prior) against about 211 ms per
+  vanilla step. The fork's own stock arm prefilled 8192 whole in about 404 ms. The prefill path with
+  segmented / prefix-flash buckets is the next gap.
+
+Files: `bench/final/ragged32Lc4096_f27dd9e_*`.
 
 ## 1024 / 512
 
