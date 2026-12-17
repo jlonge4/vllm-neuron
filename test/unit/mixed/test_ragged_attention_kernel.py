@@ -60,11 +60,10 @@ def test_ragged_attention_simulated(C, prior, B, ctx, monkeypatch):
     kc, vc, cbt, dbt, pos, q = _case(C, prior, B, ctx, seed=C + prior + B)
     tab = build_tables(C, prior, cbt, pos, dbt, NH, NKV, BS)
     q_flat = np.concatenate([q.reshape(-1, D), np.zeros((1, D), q.dtype)])
+    ints = {k: tab[k] for k in ("n_chunk_tiles", "chunk_folds", "chunk_nbf", "n_dec_tiles", "dec_groups", "dec_folds", "dec_nbf")}
     out = nki.simulate(ragged_attention_kernel)(
         q_flat, kc, vc, tab["chunk_qrows"], tab["chunk_qpos"], tab["chunk_kvrows"],
-        tab["dec_qrows"], tab["dec_qpos"], tab["dec_kvrows"],
-        n_chunk_items=tab["n_chunk_items"], chunk_folds=tab["chunk_folds"], chunk_nbf=tab["chunk_nbf"],
-        n_dec_items=tab["n_dec_items"], dec_rows=tab["dec_rows"], dec_folds=tab["dec_folds"], dec_nbf=tab["dec_nbf"],
+        tab["dec_qrows"], tab["dec_qpos"], tab["dec_kvrows"], **ints,
     )
     out = np.asarray(out).astype(np.float32)[:-1].reshape(C + B, NH, D)
     ref = _reference(C, prior, kc, vc, cbt, dbt, pos, q)
