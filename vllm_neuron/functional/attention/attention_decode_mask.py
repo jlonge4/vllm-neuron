@@ -734,6 +734,7 @@ def padded_decode_context(
     bs: int,
     q_heads: int,
     kv_heads: int,
+    live_rows: bool = False,
 ) -> int:
     """Decode context to read, padded when that keeps the decode kernel on
     DMA-transposed K.
@@ -748,6 +749,12 @@ def padded_decode_context(
     blocks are -1 in the table and masked like any position past a row's
     context.
 
+    With per-row live KV (``live_rows``, ``row_context_lens``) the context is
+    padded to the next multiple of 1024 or 2048 tokens that gives 8-token
+    blocks instead: the kernel then keeps DMA-transposed K and still runs
+    1024-token flash tiles, so each row stops within 1024 tokens of its own
+    context. A row never reads the padding.
+
     Returns:
         The context in tokens: ``s_ctx`` when its resized block length is
         already at least 8, or when padding does not reach 8.
@@ -761,6 +768,11 @@ def padded_decode_context(
 
     if blk(s_ctx) >= 8:
         return s_ctx
+    if live_rows:
+        for unit in (1024, 2048):
+            padded = -(-s_ctx // unit) * unit
+            if blk(padded) >= 8:
+                return padded
     unit = 128 * block_size
     padded = -(-s_ctx // unit) * unit
     if live and padded > 8192:

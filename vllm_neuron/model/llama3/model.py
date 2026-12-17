@@ -450,6 +450,10 @@ class LlamaAttention(nn.Module):
             config.neuron_config
             and getattr(config.neuron_config, "decode_pad_block_table", False)
         )
+        self.decode_live_kv_rows = bool(
+            config.neuron_config
+            and getattr(config.neuron_config, "decode_live_kv_rows", False)
+        )
         from vllm_neuron.parallel.neuron_parallel_state import (
             get_neuron_attention_dp_group,
             get_neuron_attention_dp_rank,
@@ -913,7 +917,15 @@ class LlamaAttention(nn.Module):
         block_table = decode_meta["block_table_tensor"]
         S_ctx = decode_meta["max_blocks_per_seq"] * block_size
         live_kw = {}
-        if self.mixed_decode_live_kv:
+        if self.decode_live_kv_rows:
+            # Per-row live KV: each decode row stops at its own live context.
+            pos_dec = positions[C:]
+            live_kw = dict(
+                pos_ids=pos_dec.view(B, 1).to(torch.float32),
+                row_context_lens=(pos_dec + 1).clamp(max=S_ctx).to(torch.int32),
+            )
+            attention_mask = None
+        elif self.mixed_decode_live_kv:
             # Live KV: the kernel masks from the positions (the prior of a row
             # is its first pos tokens; the row's own K/V come from qkv_in) and
             # runs its flash-attention loop to the longest live context only.
@@ -1351,6 +1363,13 @@ class LlamaAttention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
         S_ctx = max_blocks_per_seq * block_size
         nkh = self.num_key_value_heads_per_rank
+        # Per-row live KV (decode_live_kv_rows): each row reads and computes only
+        # its own live context. TP only (no DCP, no attention DP).
+        live_rows = (
+            self.decode_live_kv_rows
+            and self.dcp_size == 1
+            and self.attention_dp_size == 1
+        )
         if (
             self.decode_pad_block_table
             and self.dcp_size == 1
@@ -1367,6 +1386,7 @@ class LlamaAttention(nn.Module):
                 B_local,
                 self.num_q_heads_after_a2a,
                 NF.cache_kv_heads(self.v_cache),
+                live_rows=live_rows,
             )
             if S_pad > S_ctx:
                 pad = block_table.new_full(
@@ -1436,7 +1456,20 @@ class LlamaAttention(nn.Module):
         # Layer-invariant here too: mask_q_heads/local_filled/dcp_active_mask are
         # __init__ constants + per-request positions. Cache/reuse (see key def).
         live_kw = {}
-        if live_kv and not dcp_decode_active:
+        if live_rows:
+            # Per-row live KV: in-kernel mask from the positions, and each row's
+            # flash-attention loop runs to its own live context (its prior plus
+            # its S_decode new tokens), so a short row stops early next to a
+            # long one.
+            pos_rows = positions.view(B_local, S_decode)
+            live_kw = dict(
+                pos_ids=pos_rows.to(torch.float32),
+                row_context_lens=(pos_rows[:, 0] + S_decode)
+                .clamp(max=S_ctx)
+                .to(torch.int32),
+            )
+            attention_mask = None
+        elif live_kv and not dcp_decode_active:
             # Live KV: in-kernel mask from the positions, and the flash-attention
             # loop runs to the longest live context of the batch only.
             pos_rows = positions.view(B_local, S_decode)
