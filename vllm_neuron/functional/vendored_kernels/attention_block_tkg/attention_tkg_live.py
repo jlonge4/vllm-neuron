@@ -806,7 +806,14 @@ def _append_active_kv_unsupported_reason(
     if max_context_len != None and atp.use_fa:
         return f"the dynamic FA early exit (max_context_len={max_context_len}) does not implement it"
     if row_context_lens != None and atp.use_fa:
-        return "the per-row dynamic FA early exit (row_context_lens) does not implement it"
+        # The tiles of a batch tile cover at least its longest row's live context L (L <= s_prior), so
+        # the overwritten slot is at or after each row's own position L - 1: masked padding or the
+        # row's own (not yet written) slot, never a live prior token. Tested in
+        # test_cpu_decode_live_rows_kernel.py with a full-window row.
+        return (
+            "the per-row dynamic FA early exit (row_context_lens) does not implement it (here the "
+            "overwritten slot is at or after each row's own position, so no live prior token is lost)"
+        )
     if DBG_TENSORS != None:
         return (
             f"DBG_TENSORS ({len(DBG_TENSORS)} tensors) are sized from the prior s_prior tile count and would "
