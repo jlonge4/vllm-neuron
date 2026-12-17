@@ -1,21 +1,32 @@
-# Ragged mixed batching beats vanilla vllm-neuron (fork branch `mixed-fused-attn`)
+# Ragged mixed batching vs vanilla vllm-neuron (fork branch `mixed-fused-attn`)
 
-Llama-3.1-8B shapes (Hermes-3-Llama-3.1-8B), trn2.3xlarge, TP4 LNC2, bf16, 8192 in / 1024 out,
-max-num-seqs 8. Vanilla: unmodified vllm-neuron 0.32.0.1.3.0 image. Ragged: one NKI kernel attends the
-prompt chunk and all decode rows of a step; 4096-token chunks next to decodes, a lone prompt prefills
-whole with flash attention (`prefill_first_segment_flash`).
+Hermes-3-Llama-3.1-8B, trn2.3xlarge, TP4 LNC2, bf16, 8192 in / 1024 out. Both arms use the same
+config: max-num-seqs 64, 8192-token budget, the same KV cache (9495 blocks of 32). Vanilla is the
+unmodified vllm-neuron 0.32.0.1.3.0 image. Ragged (e87a01a) runs every decode plus one prompt chunk
+per step, and one NKI kernel does the attention for the chunk and all decode rows; 4096-token chunks
+next to decodes, a lone prompt prefills whole.
 
-| conc | arm | TTFT p90 ms | TPOT p90 ms | ITL p99 ms | E2E p90 / p99 s | out tok/s |
+![ragged vs vanilla, node output vs interactivity](docs/images/ragged_vs_vanilla_c1-64.png)
+
+| conc | vanilla tok/s | ragged tok/s | gain | TTFT p90 ms (van / rag) | TPOT p90 ms (van / rag) | ITL p99 ms (van / rag) |
 |---|---|---|---|---|---|---|
-| 1 | vanilla | 423 | 9.90 | 12.3 | 10.55 / 10.55 | 97.1 |
-| 1 | ragged mixed | 395 | 9.31 | 11.8 | 9.92 / 9.92 | 103.3 (+6.3%) |
-| 4 | vanilla | 1589 | 14.70 | 15.9 | 15.46 / 15.46 | 265.0 |
-| 4 | ragged mixed | 1525 | 14.14 | 15.3 | 15.03 / 15.50 | 272.9 (+3.0%) |
-| 8 | vanilla | 3162 | 22.47 | 21.9 | 23.44 / 23.45 | 349.7 |
-| 8 | ragged mixed | 1310 | 20.60 | 221.2 | 21.68 / 24.26 | 378.2 (+8.1%) |
+| 1 | 97.2 | 103.3 | +6.2% | 402 / 396 | 9.91 / 9.31 | 12.3 / 12.3 |
+| 2 | 161.6 | 178.8 | +10.7% | 772 / 888 | 12.00 / 10.81 | 14.0 / 12.9 |
+| 4 | 266.1 | 272.7 | +2.5% | 1533 / 1525 | 14.65 / 14.15 | 15.9 / 15.4 |
+| 8 | 351.0 | 378.3 | +7.8% | 3116 / 1310 | 22.40 / 20.60 | 21.8 / 220.8 |
+| 16 | 609.0 | 609.3 | 0.0% | 5991 / 1570 | 25.54 / 25.21 | 22.0 / 286.6 |
+| 32 | 751.8 | 736.2 | -2.1% | 11691 / 3210 | 41.16 / 42.40 | 31.1 / 292.6 |
+| 64 | 752.0 | 737.8 | -1.9% | 55285 / 45179 | 41.15 / 42.58 | 31.8 / 290.5 |
 
-Worse than vanilla at c8: ITL p99 (a decode token in a step with a 4096-token chunk) and E2E p99.
-Vanilla ran with a 4096-token budget; ragged with 8192.
+- Throughput: ragged wins c1 to c8 (+2.5% to +10.7%), ties at c16, and loses about 2% at c32 and c64.
+- TTFT p90: ragged is better from c8 up (3.6x at c16, 1.2x at c64). It is worse at c2.
+- ITL p99: ragged is about 10x worse from c8 up. A decode that shares a step with a 4096-token chunk
+  waits for that whole step.
+- c64: both arms hold about 33 running requests because the KV cache is full, so c64 matches c32.
+
+Raw `vllm bench serve` JSONs: `bench/final/s64vanilla_*` and `bench/final/s64ragged_*`; graph
+execution counts per bucket: `bench/final/s64ragged_e87a01a_buckets.txt`. Redraw the chart with
+`python bench/final/plot_frontier.py OUT.png TITLE "label=glob" "label=glob"`.
 
 ## All ragged runs so far
 
