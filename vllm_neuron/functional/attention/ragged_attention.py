@@ -33,7 +33,7 @@ SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 P_ROWS = 128  # query rows per tile
 
 
-def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos, mask_from):
+def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
     """Attention of tile ``w``: ``S`` sub-tiles of 128 query rows sharing KV loads.
 
     A generator: it yields between steps (``_n_steps`` of them) so the
@@ -46,9 +46,7 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
     decode items (``S = 1``). The KV of a group comes in ``nfolds`` folds of
     ``NBF`` cache blocks, one block per partition, ``block_size * NBF`` keys in
     (offset-in-block, block) order: free index ``f = t * NBF + b`` is key
-    position ``(fold * NBF + b) * block_size + t``. ``mask_from[fold]`` is the
-    first block of the fold that needs the causal mask (``>= NBF``: none,
-    ``None``: the fold is past every row of the tile and is skipped).
+    position ``(fold * NBF + b) * block_size + t``.
 
     QK: a group's Q columns, zero elsewhere, against its K^T, accumulated over
     the groups into one [128, fold keys] score tile per sub-tile. Softmax and
@@ -112,14 +110,11 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
     # Per fold: masked scores, fold max m_f, P_f = exp(S_f - m_f) with row sum
     # l_f, and O^T_f = V_f^T P_f^T. Folds combine at the end (split-K):
     # O = sum_f O_f * exp(m_f - M) / sum_f l_f * exp(m_f - M), M = max_f m_f.
-    active = [fo for fo in range(nfolds) if mask_from[fo] is not None]
-    nact = len(active)
-    m_all = [nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
-    l_all = [nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
-    oT_all = nl.ndarray((D, nact * W), dtype=nl.float32, buffer=nl.sbuf)
+    m_all = [nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
+    l_all = [nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
+    oT_all = nl.ndarray((D, nfolds * W), dtype=nl.float32, buffer=nl.sbuf)
     TB = SC // P_ROWS  # P^T transposes per PSUM tile
-    for j, fo in enumerate(active):
-        b_lo = mask_from[fo]
+    for fo in range(nfolds):
         # S > 1 only with G == 1: the one K^T fold serves every sub-tile.
         kT_shared = k_fold(0, fo) if G == 1 else None
         p = []
@@ -134,25 +129,18 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                         moving=kT2[0:D, c * SC : (c + 1) * SC],
                         accumulate=(g > 0),
                     )
-            if b_lo < NBF:
-                # Causal bias on blocks b_lo.. of every offset t, added in place in PSUM.
-                qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_scalar(dst=qrel, data=qp[s], op0=nl.subtract, operand0=float(fo * FK))
-                nm = NBF - b_lo
-                bias = nl.ndarray((P_ROWS, BS, nm), dtype=nl.float32, buffer=nl.sbuf)
-                kp3 = keypos.reshape((P_ROWS, BS, NBF))
-                nisa.tensor_scalar(
-                    dst=bias, data=kp3[0:P_ROWS, 0:BS, b_lo:NBF], op0=nl.greater, operand0=qrel,
-                    op1=nl.multiply, operand1=NEG,
-                )
-                s3 = s_ps.reshape((P_ROWS, BS, NBF))
-                nisa.tensor_tensor(dst=s3[0:P_ROWS, 0:BS, b_lo:NBF], data1=s3[0:P_ROWS, 0:BS, b_lo:NBF], data2=bias, op=nl.add)
-            nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, j : j + 1], op=nl.maximum, data=s_ps, axis=(1,))
+            qrel = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=qrel, data=qp[s], op0=nl.subtract, operand0=float(fo * FK))
+            # Masked scores: the causal bias built in place, then the scores added.
+            sm = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=sm, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
+            nisa.tensor_tensor(dst=sm, data1=s_ps, data2=sm, op=nl.add)
+            nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, fo : fo + 1], op=nl.maximum, data=sm, axis=(1,))
             negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, j : j + 1], op0=nl.multiply, operand0=-1.0)
+            nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, fo : fo + 1], op0=nl.multiply, operand0=-1.0)
             ps = nl.ndarray((P_ROWS, FK), dtype=v_blk.dtype, buffer=nl.sbuf)
             nisa.activation_reduce(
-                dst=ps, op=nl.exp, data=s_ps, reduce_op=nl.add, reduce_res=l_all[s][0:P_ROWS, j : j + 1], bias=negm
+                dst=ps, op=nl.exp, data=sm, reduce_op=nl.add, reduce_res=l_all[s][0:P_ROWS, fo : fo + 1], bias=negm
             )
             p.append(ps)
             yield
@@ -213,7 +201,7 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                         accumulate=(t > 0),
                     )
                 yield
-        nisa.tensor_copy(dst=oT_all[0:D, j * W : (j + 1) * W], src=o_ps)
+        nisa.tensor_copy(dst=oT_all[0:D, fo * W : (fo + 1) * W], src=o_ps)
 
     for s in range(S):
         # Fold weights c_f = exp(m_f - M) / L, L = sum_f l_f exp(m_f - M).
@@ -221,18 +209,18 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
         nisa.tensor_reduce(dst=mx, op=nl.maximum, data=m_all[s], axis=(1,))
         negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=negm, data=mx, op0=nl.multiply, operand0=-1.0)
-        wf = nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf)
+        wf = nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf)
         nisa.activation(dst=wf, op=nl.exp, data=m_all[s], bias=negm)
-        lw = nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf)
+        lw = nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=lw, data1=l_all[s], data2=wf, op=nl.multiply)
         L = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_reduce(dst=L, op=nl.add, data=lw, axis=(1,))
         inv = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.reciprocal(dst=inv, data=L)
-        cf = nl.ndarray((P_ROWS, nact), dtype=nl.float32, buffer=nl.sbuf)
+        cf = nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=cf, data=wf, op0=nl.multiply, operand0=inv)
         acc = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.sbuf)
-        for fo in range(nact):
+        for fo in range(nfolds):
             o_ps2 = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.psum)
             c0 = fo * W + s * P_ROWS
             nisa.nc_transpose(dst=o_ps2, data=oT_all[0:D, c0 : c0 + P_ROWS])
@@ -274,14 +262,12 @@ def ragged_attention_kernel(
     chunk_heads: int,
     chunk_folds: int,
     chunk_nbf: int,
-    chunk_prior: int,
-    chunk_len: int,
     n_dec_tiles: int,
     dec_groups: int,
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, causal chunk plan).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
@@ -293,9 +279,6 @@ def ragged_attention_kernel(
         chunk_kvrows: ``[n_chunk_tiles * chunk_nbf, chunk_folds]`` int32
             ``block * Nkv + kv_head`` of each tile's KV blocks: row
             ``tile * nbf + b``, column ``fold`` is block ``fold * nbf + b``.
-        chunk_prior, chunk_len: tokens before the chunk and in it (chunk tile
-            ``kv_head * n_qblocks + qblock``); they set each chunk tile's causal
-            fold plan.
         dec_qrows, dec_qpos: ``[n_dec_tiles * 128, 1]``; a decode tile packs
             ``dec_groups`` decode items of ``128 / dec_groups`` rows.
         dec_kvrows: ``[n_dec_tiles * dec_nbf, dec_groups * dec_folds]``, column
@@ -310,24 +293,11 @@ def ragged_attention_kernel(
     k_blk = k_cache.reshape((k_cache.shape[0] * k_cache.shape[1], k_cache.shape[2] * D))
     v_blk = v_cache.reshape((v_cache.shape[0] * v_cache.shape[1], v_cache.shape[2] * D))
     out_flat = nl.ndarray((R, D), dtype=q_flat.dtype, buffer=nl.shared_hbm)
-    bs = k_cache.shape[2]
-    nqb = -(-chunk_len // P_ROWS)
-    tiles = []
-    for w in range(n_chunk_tiles):
-        # Causal plan of query block qb: fold fo is skipped past the block's last
-        # position; within it, blocks before the block holding the first
-        # position are visible to every row and get no mask.
-        qb = w % nqb
-        q0 = chunk_prior + qb * P_ROWS
-        q1 = min(q0 + P_ROWS, chunk_prior + chunk_len) - 1
-        mask_from = [
-            None if fo * chunk_nbf * bs > q1 else max(0, q0 // bs - fo * chunk_nbf) for fo in range(chunk_folds)
-        ]
-        tiles.append((w, chunk_heads, 1, chunk_folds, chunk_nbf, chunk_qrows, chunk_qpos, chunk_kvrows, mask_from))
-    for w in range(n_dec_tiles):
-        tiles.append((w, 1, dec_groups, dec_folds, dec_nbf, dec_qrows, dec_qpos, dec_kvrows, [0] * dec_folds))
+    tiles = [(w, chunk_heads, 1, chunk_folds, chunk_nbf, chunk_qrows, chunk_qpos, chunk_kvrows) for w in range(n_chunk_tiles)]
+    tiles += [(w, 1, dec_groups, dec_folds, dec_nbf, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_tiles)]
     # Key position of each fold column relative to the fold start, built once
     # per fold size: fold fo compares it with (row position - fo * fold keys).
+    bs = k_cache.shape[2]
     keypos = {}
     for nbf in sorted({chunk_nbf, dec_nbf}):
         keypos[nbf] = nl.ndarray((P_ROWS, bs * nbf), dtype=nl.float32, buffer=nl.sbuf)
@@ -335,11 +305,10 @@ def ragged_attention_kernel(
     # This core's tiles in two streams, decode and chunk, advanced in
     # proportion so decode KV DMA runs under chunk compute.
     streams = [[], []]
-    for i, (w, S, G, nf, nbf, qr, qps, kvr, mf) in enumerate(tiles):
+    for i, (w, S, G, nf, nbf, qr, qps, kvr) in enumerate(tiles):
         if i % num_shard == shard_id:
-            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf], mf)
-            nact = sum(m is not None for m in mf)
-            streams[int(G > 1)].append((gen, _n_steps(S, G, nact, bs)))
+            gen = _tile_steps(w, S, G, nf, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf])
+            streams[int(G > 1)].append((gen, _n_steps(S, G, nf, bs)))
     total = [sum(n for _, n in st) for st in streams]
     done = [0, 0]
     while any(streams):
@@ -419,6 +388,6 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
     return dict(
         chunk_qrows=col(cq, np.int32), chunk_qpos=col(cp, np.float32), chunk_kvrows=tile_ids(ckv, 1, chunk_folds, chunk_nbf),
         dec_qrows=col(dq, np.int32), dec_qpos=col(dp, np.float32), dec_kvrows=tile_ids(dkv, dec_groups, dec_folds, dec_nbf),
-        n_chunk_tiles=len(ckv), chunk_heads=g, chunk_folds=chunk_folds, chunk_nbf=chunk_nbf, chunk_prior=prior, chunk_len=C,
+        n_chunk_tiles=len(ckv), chunk_heads=g, chunk_folds=chunk_folds, chunk_nbf=chunk_nbf,
         n_dec_tiles=n_dec_tiles, dec_groups=dec_groups, dec_folds=dec_folds, dec_nbf=dec_nbf,
     )
