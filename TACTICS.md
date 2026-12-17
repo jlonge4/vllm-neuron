@@ -378,3 +378,46 @@ Simulator instruction counts per layer per rank (nc_matmul + nc_transpose), prio
 | 32 | 4354 | 4574 (+5%) | 0 |
 
 Padding adds PE instructions at both sizes, so this direction is dropped without a device compile.
+
+### Parity arm: where a 4096-token mixed step goes (measured, 2-layer live profile)
+
+Arm: `mixed-parity` (per-row live KV, runtime prior, whole-prompt packing), C=4096, 32 decode rows, prior 4096.
+Live system trace, one LNC2 rank. A mixed step is 19.9 ms at 2 layers: about 8.1 ms per layer plus about 3.7 ms fixed (embedding, lm_head, sampling).
+At 32 layers that is about 263 ms, which matches the 262 to 282 ms ITL max of the 8192/1024 bench.
+
+| per layer | measured | floor (157 TF/s, 716 GB/s) |
+|---|---|---|
+| attention phase (qkv, prefill attention, decode attention, out-proj, prior kernels) | ~4.0 ms | ~1.6 ms |
+| MLP (66% of TE peak) | 3.5 ms | 2.3 ms |
+| collectives (reduce-scatter, all-gather) | ~0.8 ms | |
+
+Prefill attention (`attention_cte`) runs at 39% of TE peak. Decode attention runs at 520 GB/s and does not overlap the prefill attention.
+
+### Mixed chunk 1024 instead of 4096 (not kept)
+
+Prediction: smaller mixed steps at about the same throughput, since every mixed step also emits a decode token.
+Measured, 32 layers, 8192/1024, n=64, solo, server on CPUs 48-71, 0 failures:
+
+| conc | C=4096 tok/s | C=1024 tok/s | C=4096 ITL p99 / max | C=1024 ITL p99 / max | C=4096 TTFT p90 | C=1024 TTFT p90 |
+|---|---|---|---|---|---|---|
+| 4 | 223.6 | 216.7 | 16.4 / 262 | 82.7 / 111 | 1401 | 1052 |
+| 8 | 346.4 | 332.6 | 207.9 / 262 | 93.8 / 108 | 1198 | 1280 |
+| 16 | 506.1 | 458.5 | 277.9 / 282 | 126.3 / 128 | 4544 | 6756 |
+| 32 | 594.3 | 539.6 | 280.5 / 282 | 126.7 / 129 | 12705 | 20271 |
+
+The worst stall falls from about 270 ms to about 120 ms, but throughput drops 3 to 9%.
+A 1024-token mixed step costs about 128 ms at 32 layers, half the 4096-token step, so a prompt costs about twice the device time.
+In a 2-layer profile, prefill attention over a 7168-token prior is 1.55 ms per layer (attention_cte 0.86 at 27% of TE peak, runtime-prior gather 0.48, reduce 0.21) against a 0.23 ms floor.
+The chunk size is not the lever until that kernel is faster.
+
+### Runtime-prior exp transposes on PE (`rtprior-fast`, not kept)
+
+Branch `rtprior-fast` (2bb8f72): exp tiles transposed on PE for one in four tiles (pattern `ddda`), Q transposed once per head, K gathered by token rows.
+Prediction from the profile rates: 1007 to about 750 us at C=1024, P=8192. Simulator rel err at most 5.6e-3.
+Measured in the 2-layer C=1024 model (live trace, median): the segmented mixed step got slower, 6521 to 6815 us (8 rows) and 8175 to 8448 us (32 rows). First-segment and decode steps are unchanged.
+Dropped. The remaining ideas there are keeping V tiles in the PE across the 8 query groups and keeping o in SBUF across segments.
+
+### Per-row live KV on long uniform rows (measured)
+
+2-layer decode step, 32 rows of about 8000 to 9000 tokens, C=4096 arm, live trace: 3574 us with `decode_live_kv_rows`, 3203 us without (-10%, about 185 us per layer).
+Mixed steps are within 2%. At 8192/1024 every row is long, so the per-row kernel saves almost no KV reads and pays its per-tile cost.
