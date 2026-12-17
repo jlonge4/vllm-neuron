@@ -732,14 +732,21 @@ def _load_row_tile_trip_count(
     then runs ``reg`` dynamic tiles plus the static last tile.
     """
     tile_bs = btc.tile_bs
-    lens_sb = sbm.alloc_stack((1, tile_bs), dtype=nl.int32, buffer=nl.sbuf, name=f"{sbm.get_name_prefix()}row_lens_bt{btc.batch_tile_idx}")
-    nisa.dma_copy(
-        dst=lens_sb,
-        src=row_context_lens.reshape((1, cfg.bs)).slice(
-            1, start=btc.global_batch_offset, end=btc.global_batch_offset + tile_bs
-        ),
-        name=f"{sbm.get_name_prefix()}row_lens_load_bt{btc.batch_tile_idx}",
+    # With batch sharding every core runs the same loop structure (the rolled FA loop synchronizes the
+    # two cores of the LNC), so both cores must take the same trip count: use the longest row of this
+    # tile position over all batch shards.
+    n_shards = atp.bs_n_prgs
+    lens_sb = sbm.alloc_stack(
+        (1, n_shards * tile_bs), dtype=nl.int32, buffer=nl.sbuf, name=f"{sbm.get_name_prefix()}row_lens_bt{btc.batch_tile_idx}"
     )
+    for shard in range(n_shards):
+        start = shard * atp.bs_per_nc + btc.tile_batch_offset
+        nisa.dma_copy(
+            dst=lens_sb[:, shard * tile_bs : (shard + 1) * tile_bs],
+            src=row_context_lens.reshape((1, cfg.bs)).slice(1, start=start, end=start + tile_bs),
+            name=f"{sbm.get_name_prefix()}row_lens_load_bt{btc.batch_tile_idx}_s{shard}",
+        )
+    tile_bs = n_shards * tile_bs
     ctx_sb = sbm.alloc_stack((1, 1), dtype=nl.int32, buffer=nl.sbuf, name=f"{sbm.get_name_prefix()}row_ctx_bt{btc.batch_tile_idx}")
     if tile_bs == 1:
         nisa.tensor_copy(dst=ctx_sb, src=lens_sb)
