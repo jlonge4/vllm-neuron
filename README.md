@@ -19,7 +19,7 @@ next to decodes, a lone prompt prefills whole.
 | 64 | 752.0 | 737.8 | -1.9% | 55285 / 45179 | 41.15 / 42.58 | 31.8 / 290.5 |
 
 - Throughput: ragged wins c1 to c8 (+2.5% to +10.7%), ties at c16, and loses about 2% at c32 and c64.
-- TTFT p90: ragged is better from c8 up (3.6x at c16, 1.2x at c64). It is worse at c2.
+- TTFT p90: ragged is better from c8 up (3.8x at c16, 1.2x at c64). It is worse at c2.
 - ITL p99: ragged is about 10x worse from c8 up. A decode that shares a step with a 4096-token chunk
   waits for that whole step.
 - c64: both arms hold about 33 running requests because the KV cache is full, so c64 matches c32.
