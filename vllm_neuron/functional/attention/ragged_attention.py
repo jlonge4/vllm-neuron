@@ -28,16 +28,16 @@ from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
 NEG = -30000.0
 
 
-NBF = 128  # KV blocks per fold (one block per partition)
+MAX_NBF = 128  # KV blocks per fold at most (one block per partition)
 SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 
 
-def _process_item(w, M, nfolds, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
-    """Attention of work item ``w`` (``M`` rows, ``nfolds`` folds of 128 KV blocks).
+def _process_item(w, M, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, out_flat, keypos):
+    """Attention of work item ``w`` (``M`` rows, ``nfolds`` folds of ``NBF`` KV blocks).
 
-    A fold holds 128 cache blocks of the item's sequence, one block per
-    partition, ``block_size * 128`` keys in (offset-in-block, block) order:
-    free index ``f = t * 128 + b`` is key position ``(fold * 128 + b) * block_size + t``.
+    A fold holds ``NBF`` cache blocks of the item's sequence, one block per
+    partition, ``block_size * NBF`` keys in (offset-in-block, block) order:
+    free index ``f = t * NBF + b`` is key position ``(fold * NBF + b) * block_size + t``.
     """
     D = q_flat.shape[1]
     BS = k_blk.shape[1] // D
@@ -147,9 +147,11 @@ def ragged_attention_kernel(
     dec_kvrows,
     n_chunk_items: int,
     chunk_folds: int,
+    chunk_nbf: int,
     n_dec_items: int,
     dec_rows: int,
     dec_folds: int,
+    dec_nbf: int,
 ):
     """Paged attention of all query rows of a mixed step.
 
@@ -161,7 +163,7 @@ def ragged_attention_kernel(
             (int32) and position (fp32) of each chunk item slot.
         chunk_kvrows: ``[n_chunk_items * chunk_folds * 128, 1]`` int32
             ``block * Nkv + kv_head`` of each of an item's KV blocks, in
-            position order (128 blocks per fold).
+            position order (``*_nbf`` blocks per fold).
         dec_qrows, dec_qpos, dec_kvrows: the same for the decode items
             (``dec_rows`` rows each, ``dec_folds`` folds).
 
@@ -174,16 +176,18 @@ def ragged_attention_kernel(
     k_blk = k_cache.reshape((k_cache.shape[0] * k_cache.shape[1], k_cache.shape[2] * D))
     v_blk = v_cache.reshape((v_cache.shape[0] * v_cache.shape[1], v_cache.shape[2] * D))
     out_flat = nl.ndarray((R, D), dtype=q_flat.dtype, buffer=nl.shared_hbm)
-    items = [(w, 128, chunk_folds, chunk_qrows, chunk_qpos, chunk_kvrows) for w in range(n_chunk_items)]
-    items += [(w, dec_rows, dec_folds, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_items)]
-    # Key position of each fold column relative to the fold start, built once:
-    # fold fo of an item compares it with (row position - fo * fold keys).
+    items = [(w, 128, chunk_folds, chunk_nbf, chunk_qrows, chunk_qpos, chunk_kvrows) for w in range(n_chunk_items)]
+    items += [(w, dec_rows, dec_folds, dec_nbf, dec_qrows, dec_qpos, dec_kvrows) for w in range(n_dec_items)]
+    # Key position of each fold column relative to the fold start, built once
+    # per fold size: fold fo of an item compares it with (row position - fo * fold keys).
     bs = k_cache.shape[2]
-    keypos = nl.ndarray((128, bs * NBF), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.iota(dst=keypos, pattern=[[1, bs], [bs, NBF]], offset=0, channel_multiplier=0)
-    for i, (w, M, nt, qr, qps, kvr) in enumerate(items):
+    keypos = {}
+    for nbf in sorted({chunk_nbf, dec_nbf}):
+        keypos[nbf] = nl.ndarray((128, bs * nbf), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.iota(dst=keypos[nbf], pattern=[[1, bs], [bs, nbf]], offset=0, channel_multiplier=0)
+    for i, (w, M, nt, nbf, qr, qps, kvr) in enumerate(items):
         if i % num_shard == shard_id:
-            _process_item(w, M, nt, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos)
+            _process_item(w, M, nt, nbf, q_flat, k_blk, v_blk, qr, qps, kvr, out_flat, keypos[nbf])
     return out_flat
 
 
@@ -198,35 +202,39 @@ def build_tables(C, prior, chunk_block_table, dec_positions, dec_block_tables, n
     spare = (C + B) * nh
     big = float(1 << 24)  # spare slots attend everything; their output is discarded
 
-    def kv_rows(bt_row, n, kvh, nfolds):
+    def fold_shape(nblocks):
+        # Fewest folds of at most 128 blocks; fold size a multiple of 16.
+        nf = max(1, -(-nblocks // MAX_NBF))
+        return nf, -(-(-(-nblocks // nf)) // 16) * 16
+
+    def kv_rows(bt_row, n, kvh, nfolds, nbf):
         # block * Nkv + kv_head of each KV block; blocks past the context
         # repeat the first block (in bounds, masked by position).
-        nb = nfolds * NBF
+        nb = nfolds * nbf
         used = -(-n // block_size)
         i = np.arange(nb)
         b = np.where(i < used, bt_row[np.minimum(i, max(used - 1, 0))], bt_row[0])
         return (b.astype(np.int64) * nkv + kvh).astype(np.int32)
 
     nct = -(-C // 128)
-    fold_keys = NBF * block_size
-    chunk_folds = -(-(prior + C) // fold_keys)
+    chunk_folds, chunk_nbf = fold_shape(-(-(prior + C) // block_size))
     cq, cp, ckv = [], [], []
     for h in range(nh):
         for blk in range(nct):
             t = np.arange(blk * 128, blk * 128 + 128)
             cq.append(np.where(t < C, t * nh + h, spare))
             cp.append(np.where(t < C, prior + t, big))
-            ckv.append(kv_rows(chunk_block_table, prior + C, h // g, chunk_folds))
-    dec_folds = max(1, -(-(int(max(dec_positions)) + 1) // fold_keys)) if B else 1
+            ckv.append(kv_rows(chunk_block_table, prior + C, h // g, chunk_folds, chunk_nbf))
+    dec_folds, dec_nbf = fold_shape(-(-(int(max(dec_positions)) + 1) // block_size)) if B else (1, 16)
     dq, dp, dkv = [], [], []
     for b in range(B):
         for kvh in range(nkv):
             dq.append((C + b) * nh + kvh * g + np.arange(g))
             dp.append(np.full(g, float(dec_positions[b])))
-            dkv.append(kv_rows(dec_block_tables[b], int(dec_positions[b]) + 1, kvh, dec_folds))
+            dkv.append(kv_rows(dec_block_tables[b], int(dec_positions[b]) + 1, kvh, dec_folds, dec_nbf))
     col = lambda xs, dt: np.concatenate(xs).astype(dt).reshape(-1, 1)
     return dict(
         chunk_qrows=col(cq, np.int32), chunk_qpos=col(cp, np.float32), chunk_kvrows=col(ckv, np.int32),
         dec_qrows=col(dq, np.int32), dec_qpos=col(dp, np.float32), dec_kvrows=col(dkv, np.int32),
-        n_chunk_items=len(cq), chunk_folds=chunk_folds, n_dec_items=len(dq), dec_rows=g, dec_folds=dec_folds,
+        n_chunk_items=len(cq), chunk_folds=chunk_folds, chunk_nbf=chunk_nbf, n_dec_items=len(dq), dec_rows=g, dec_folds=dec_folds, dec_nbf=dec_nbf,
     )
