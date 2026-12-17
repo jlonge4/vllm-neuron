@@ -6,6 +6,7 @@ from .spec_decode_correction import (
 from .attention.attention_decode_mask import (
     cache_kv_heads,
     gen_attention_decode_mask,
+    padded_decode_context,
 )
 from .attention.attention_decode import attention_decode
 from .attention.qkv import qkv_proj
