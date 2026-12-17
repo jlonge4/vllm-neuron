@@ -1253,6 +1253,22 @@ class LlamaAttention(nn.Module):
             k_flash = k.transpose(1, 2)  # [Nh, Dh, T]
             v_flash = v  # [Nh, T, Dh]
 
+            # Packed first segments (several prompts in one chunk): each row
+            # attends only inside its own prompt, [seq start, row + 1).
+            bounds = {}
+            seq_start = attn_metadata[layer_name].get("packed_seq_start")
+            if seq_start is not None:
+                n_heads, n_rows = q_flash.shape[0], q_flash.shape[2]
+                rows = torch.arange(n_rows, device=seq_start.device)
+                bounds = dict(
+                    bound_min=seq_start.to(torch.float32)
+                    .view(1, n_rows, 1)
+                    .expand(n_heads, n_rows, 1),
+                    bound_max=(rows + 1)
+                    .to(torch.float32)
+                    .view(1, n_rows, 1)
+                    .expand(n_heads, n_rows, 1),
+                )
             attn_output = NF.flash_attention(
                 q_flash,
                 k_flash,
@@ -1261,6 +1277,7 @@ class LlamaAttention(nn.Module):
                 tp_q=False,
                 tp_out=True,
                 allow_vector_exp=False,
+                **bounds,
             )  # [Nh, Dh, T]
 
         # ── Step 5: Output Projection ────────────────────────────────────
