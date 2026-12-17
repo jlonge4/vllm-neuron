@@ -362,7 +362,9 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
             nisa.tensor_scalar(
                 dst=bias, data=coli[0:P_ROWS, 0:nd], op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG
             )
-        p = []
+        nkt = b - a
+        # P^T of the fold for PV: key tile k, sub-tile s at columns k * W + s * 128.
+        pTb = nl.ndarray((P_ROWS, nkt * W), dtype=q_flat.dtype, buffer=nl.sbuf)
         for s in range(S):
             s_ps = nl.ndarray((P_ROWS, FKf), dtype=nl.float32, buffer=nl.psum)
             for c in range(0, FKf, SC):
@@ -386,20 +388,22 @@ def _chunk_tile_steps(w, qb, S, nh, prior, C, q_flat, kv, out_flat, coli):
             nisa.activation_reduce(
                 dst=ps, op=nl.exp, data=sm, reduce_op=nl.add, reduce_res=l_all[s][0:P_ROWS, j : j + 1], bias=negm
             )
-            p.append(ps)
+            # DMA transpose of P in 512-key pieces (as nkilib CTE): no PE transposes, no PSUM copies.
+            for c4 in range(0, nkt, SC // P_ROWS):
+                m4 = min(SC // P_ROWS, nkt - c4)
+                nisa.dma_transpose(
+                    dst=pTb.ap([[nkt * W, P_ROWS], [1, 1], [W, m4], [1, P_ROWS]], offset=c4 * W + s * P_ROWS),
+                    src=ps.ap([[FKf, P_ROWS], [1, 1], [P_ROWS, m4], [1, P_ROWS]], offset=c4 * P_ROWS),
+                )
             yield
         # PV, transposed: O^T[:, all sub-tiles] += V_k^T contracted with P^T_k, per key tile.
         o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
-        for k in range(b - a):
-            pT_ps = nl.ndarray((P_ROWS, W), dtype=q_flat.dtype, buffer=nl.psum)
-            for s in range(S):
-                nisa.nc_transpose(
-                    dst=pT_ps[0:P_ROWS, s * P_ROWS : (s + 1) * P_ROWS], data=p[s][0:P_ROWS, k * P_ROWS : (k + 1) * P_ROWS]
-                )
-            pT = nl.ndarray((P_ROWS, W), dtype=q_flat.dtype, buffer=nl.sbuf)
-            nisa.tensor_copy(dst=pT, src=pT_ps)
+        for k in range(nkt):
             kt = a + k
-            nisa.nc_matmul(dst=o_ps, stationary=VT[0:P_ROWS, kt * D : (kt + 1) * D], moving=pT, accumulate=(k > 0))
+            nisa.nc_matmul(
+                dst=o_ps, stationary=VT[0:P_ROWS, kt * D : (kt + 1) * D], moving=pTb[0:P_ROWS, k * W : (k + 1) * W],
+                accumulate=(k > 0),
+            )
             yield
         nisa.tensor_copy(dst=oT_all[0:D, j * W : (j + 1) * W], src=o_ps)
     o4 = nl.ndarray((P_ROWS, S * D), dtype=out_flat.dtype, buffer=nl.sbuf)
@@ -484,7 +488,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, key-ordered causal chunk tiles, static chunk row DMAs).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, key-ordered causal chunk tiles, static chunk row DMAs, DMA-transposed chunk P).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
