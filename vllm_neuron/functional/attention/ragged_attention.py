@@ -23,7 +23,11 @@ import numpy as np
 import nki
 import nki.isa as nisa
 import nki.language as nl
+from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 NEG = -30000.0
 
@@ -781,9 +785,6 @@ def ragged_attention_reference(q, k_cache, v_cache, C, cached_seq_len, chunk_blo
     return out.reshape(T, nh * D).to(q.dtype)
 
 
-_ragged_wrapped = None
-
-
 def ragged_attention(q, k_cache, v_cache, C, prior_bucket, cached_seq_len, chunk_block_table, dec_positions,
                      dec_block_tables, nh, nkv, scale):
     """Attention of every row of a mixed step in one ragged kernel.
@@ -803,19 +804,11 @@ def ragged_attention(q, k_cache, v_cache, C, prior_bucket, cached_seq_len, chunk
         ``[C + B, nh * D]`` attention output.
     """
     import torch
-    from vllm_neuron.utils.neuron_utils import can_run_kernel
 
     if not can_run_kernel(q):
         return ragged_attention_reference(
             q, k_cache, v_cache, C, cached_seq_len, chunk_block_table, dec_positions, dec_block_tables, nh, nkv, scale
         )
-    global _ragged_wrapped
-    if _ragged_wrapped is None:
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-
-        _ragged_wrapped = wrap_nki(ragged_attention_kernel)
-    from vllm_neuron.utils.hardware_config import get_logical_nc_config
-
     T = q.shape[0]
     D = k_cache.shape[-1]
     tables, ints = build_tables_torch(
@@ -825,3 +818,8 @@ def ragged_attention(q, k_cache, v_cache, C, prior_bucket, cached_seq_len, chunk
     q_flat = torch.cat([(q * scale).to(q.dtype).reshape(T * nh, D), q.new_zeros(1, D)])
     out = _ragged_wrapped[get_logical_nc_config()](q_flat, k_cache, v_cache, *tables, **ints)
     return out[: T * nh].reshape(T, nh * D)
+
+
+# Created once at import: a module global set inside the traced forward would
+# become a torch.compile guard and force a recompile on the next step.
+_ragged_wrapped = wrap_nki(ragged_attention_kernel)
