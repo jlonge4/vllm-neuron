@@ -922,9 +922,7 @@ class LlamaAttention(nn.Module):
         block_table = decode_meta["block_table_tensor"]
         S_ctx = decode_meta["max_blocks_per_seq"] * block_size
         live_kw = {}
-        if self.decode_live_kv_rows and NF.live_rows_pays(
-            B, self.num_q_heads_after_a2a
-        ):
+        if self.decode_live_kv_rows:
             # Per-row live KV: each decode row stops at its own live context.
             pos_dec = positions[C:]
             live_kw = dict(
@@ -1377,7 +1375,6 @@ class LlamaAttention(nn.Module):
             self.decode_live_kv_rows
             and self.dcp_size == 1
             and self.attention_dp_size == 1
-            and NF.live_rows_pays(B_local, self.num_q_heads_after_a2a)
         )
         if (
             self.decode_pad_block_table
@@ -2188,9 +2185,6 @@ class LlamaModel(nn.Module):
         meta = attn_metadata["layers.0.self_attn"]
         return (
             getattr(attn, "decode_live_kv_rows", False)
-            and NF.live_rows_pays(
-                input_ids.shape[0], getattr(attn, "num_q_heads_after_a2a", 0)
-            )
             and getattr(attn, "dcp_size", 1) == 1
             and getattr(attn, "attention_dp_size", 1) == 1
             and meta.get("slot_mapping") is not None

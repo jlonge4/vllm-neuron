@@ -819,15 +819,3 @@ def live_rows_order(row_lens: Tensor) -> tuple[Tensor, Tensor]:
     order = ((dest[None, :] == idx[:, None]).to(torch.int64) * idx[None, :]).sum(dim=1)
     return order, dest
 
-
-def live_rows_pays(bs: int, q_heads: int) -> bool:
-    """Whether per-row live KV (``decode_live_kv_rows``) runs for a decode batch.
-
-    Only where the decode kernel shards the batch over the two LNC2 cores
-    (``bs * q_heads >= 128``, q_heads per rank). With fewer rows the kernel
-    shards the context instead and one batch tile covers every row; on trn2
-    the dynamic per-row loop then cost more than it saved (B=8 in a 10240
-    context: 369 us against 321 us for the stock kernel), so those batches
-    keep the stock decode.
-    """
-    return get_logical_nc_config() == 2 and bs * q_heads >= 128

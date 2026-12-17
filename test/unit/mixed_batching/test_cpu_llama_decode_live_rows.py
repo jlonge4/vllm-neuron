@@ -47,9 +47,9 @@ NUM_LAYERS = 2
 # Prior tokens of each decode row; None is a padded row. MAX_MODEL_LEN - 1 is a
 # full window: its live context is the whole bucket.
 PRIORS = [40, 1000, 9000, 3000, MAX_MODEL_LEN - 1, None]
-# Decode row bucket: 16 rows x 8 Q heads per rank reach the 128 partitions at
-# which the kernel shards the batch, where decode_live_kv_rows engages
-# (NF.live_rows_pays, LNC2).
+# Decode row bucket. 16 rows x 8 Q heads per rank reach the 128 partitions at
+# which the LNC2 kernel shards the batch, so the batch-half row order of
+# NF.live_rows_order is exercised.
 NUM_ROWS = 16
 
 
@@ -225,12 +225,10 @@ def _run_arm(checkpoint, rows, pad, torch_reference=False):
 @pytest.mark.parametrize("pad", [False, True])
 def test_decode_live_rows_equals_stock_decode(tiny_checkpoint, pad, monkeypatch):
     from vllm_neuron import envs
-    import vllm_neuron.functional as NF
 
     if not envs.VLLM_NEURON_CPU_MODE:
         pytest.skip("runs the CPU fallback paths (VLLM_NEURON_CPU_MODE=1)")
     monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")  # the rank processes inherit it
-    assert NF.live_rows_pays(NUM_ROWS, 8)
 
     ref_logits, ref_caches = _run_arm(
         tiny_checkpoint, rows=False, pad=pad, torch_reference=True
