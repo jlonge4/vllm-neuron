@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """The ragged mixed-step attention kernel under the NKI simulator (LNC2) at
 Llama-3.1-8B TP4 per-rank head shapes, against a dense fp32 reference: one
-prefill chunk over its paged prior plus B decode rows over their own pages."""
+prefill chunk over its paged prior plus B decode rows over their own pages.
+
+Shapes follow the nkilib test method: pairwise coverage over the shape axes
+(every pair of axis values appears in some case) with invalid combinations
+filtered out, plus the model-config vectors this kernel serves."""
+
+import itertools
 
 import numpy as np
 import pytest
@@ -21,7 +27,7 @@ G = NH // NKV
 def _case(C, prior, B, ctx, seed):
     rng = np.random.default_rng(seed)
     bf = ml_dtypes.bfloat16
-    wc, wd = (prior + C) // BS, ctx // BS
+    wc, wd = -(-(prior + C) // BS), -(-ctx // BS)
     nb = 1 + wc + B * wd
     kc = rng.standard_normal((nb, NKV, BS, D)).astype(bf)
     vc = rng.standard_normal((nb, NKV, BS, D)).astype(bf)
@@ -29,7 +35,8 @@ def _case(C, prior, B, ctx, seed):
     cbt = perm[:wc].astype(np.int32)
     dbt = perm[wc:].reshape(B, wd).astype(np.int32)
     pos = rng.integers(0, ctx, B)
-    pos[0] = ctx - 1
+    if B:
+        pos[0] = ctx - 1
     q = (rng.standard_normal((C + B, NH, D)) / D**0.5).astype(bf)
     return kc, vc, cbt, dbt, pos, q
 
@@ -54,7 +61,42 @@ def _reference(C, prior, kc, vc, cbt, dbt, pos, q):
     return out
 
 
-@pytest.mark.parametrize("C,prior,B,ctx", [(128, 0, 4, 256), (256, 64, 8, 512), (256, 1056, 32, 2048)])
+# Shape axes. C: chunk tokens (1, partial tile, one tile, several, a serving
+# chunk); prior: tokens before the chunk (none, mid-block, block-aligned, long);
+# B: decode rows (none, one, partial and full 32-group tiles, one over);
+# ctx: longest decode context (one token, under/over a block, long).
+AXES = dict(
+    C=[1, 100, 128, 300, 1024],
+    prior=[0, 5, 32, 1000, 2048],
+    B=[0, 1, 7, 32, 33],
+    ctx=[1, 31, 33, 700, 2048],
+)
+
+
+def _valid(C, prior, B, ctx):
+    return C > 0 or B > 0
+
+
+def _pairs(axes, valid):
+    """Greedy pairwise covering set: each step takes the valid case that covers
+    the most not-yet-covered (axis value, axis value) pairs."""
+    names = list(axes)
+    combos = [c for c in itertools.product(*axes.values()) if valid(*c)]
+    pairs_of = lambda c: {(i, c[i], j, c[j]) for i, j in itertools.combinations(range(len(names)), 2)}
+    todo = set().union(*(pairs_of(c) for c in combos))
+    cases = []
+    while todo:
+        best = max(combos, key=lambda c: len(pairs_of(c) & todo))
+        cases.append(best)
+        todo -= pairs_of(best)
+    return cases
+
+
+# Model-config vectors (Hermes-3-Llama-3.1-8B, TP4, block 32): serving mixed steps.
+MODEL_CONFIG = [(128, 0, 4, 256), (256, 64, 8, 512), (256, 1056, 32, 2048)]
+
+
+@pytest.mark.parametrize("C,prior,B,ctx", MODEL_CONFIG + _pairs(AXES, _valid))
 def test_ragged_attention_simulated(C, prior, B, ctx, monkeypatch):
     monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
     kc, vc, cbt, dbt, pos, q = _case(C, prior, B, ctx, seed=C + prior + B)
@@ -69,6 +111,7 @@ def test_ragged_attention_simulated(C, prior, B, ctx, monkeypatch):
     ref = _reference(C, prior, kc, vc, cbt, dbt, pos, q)
     assert np.isfinite(out).all()
     rel = lambda a, b: float(np.linalg.norm(a - b) / np.linalg.norm(b))
-    assert rel(out[:C], ref[:C]) < 1e-2, rel(out[:C], ref[:C])
+    if C:
+        assert rel(out[:C], ref[:C]) < 1e-2, rel(out[:C], ref[:C])
     for b in range(B):
         assert rel(out[C + b], ref[C + b]) < 1e-2, (b, rel(out[C + b], ref[C + b]))
