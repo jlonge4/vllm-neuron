@@ -8,7 +8,7 @@ decode rows in one loop. Enable with `mixed_batching`, `mixed_shared_projections
 and `mixed_ragged_attention` in `neuron_config`.
 
 First proof of concept, Llama-3.1-8B shapes (Hermes-3-Llama-3.1-8B), trn2.3xlarge, TP4 LNC2, bf16,
-8192 in / 1024 out, max-num-seqs 8, 1024- or 4096-token chunks next to running decodes. Vanilla is the unmodified vllm-neuron 0.32.0.1.3.0
+8192 in / 1024 out, max-num-seqs 8, 1024- or 4096-token chunks next to running decodes. "+ first-seg flash" adds an 8192-token budget (a lone prompt prefills in one step) and `prefill_first_segment_flash` (a prompt with no cache runs plain flash attention). Vanilla is the unmodified vllm-neuron 0.32.0.1.3.0
 image with the same token budget.
 
 | conc | arm | TTFT p90 ms | TPOT p90 ms | ITL p99 ms | E2E p90 s | out tok/s |
@@ -16,12 +16,15 @@ image with the same token budget.
 | 1 | vanilla | 423 | 9.90 | 12.3 | 10.55 | 97.1 |
 | 1 | ragged mixed C=1024 | 1291 | 9.33 | 11.8 | 10.83 | 94.6 (-2.6%) |
 | 1 | ragged mixed C=4096 | 1359 | 9.31 | 11.7 | 10.88 | 94.1 (-3.1%) |
+| 1 | ragged mixed C=4096 + first-seg flash | 395 | 9.31 | 11.8 | 9.92 | 103.3 (+6.3%) |
 | 4 | vanilla | 1589 | 14.70 | 15.9 | 15.46 | 265.0 |
 | 4 | ragged mixed C=1024 | 1279 | 14.59 | 97.6 | 16.18 | 259.1 (-2.2%) |
 | 4 | ragged mixed C=4096 | 1527 | 14.14 | 15.2 | 15.78 | 270.7 (+2.1%) |
+| 4 | ragged mixed C=4096 + first-seg flash | 1525 | 14.14 | 15.3 | 15.03 | 272.9 (+3.0%) |
 | 8 | vanilla | 3162 | 22.47 | 21.9 | 23.44 | 349.7 |
 | 8 | ragged mixed C=1024 | 1804 | 21.43 | 99.7 | 23.54 | 358.0 (+2.4%) |
 | 8 | ragged mixed C=4096 | 1719 | 20.61 | 220.9 | 22.47 | 376.0 (+7.5%) |
+| 8 | ragged mixed C=4096 + first-seg flash | 1310 | 20.60 | 221.2 | 21.68 | 378.2 (+8.1%) |
 
 Kernel timings vs the split kernels: `TACTICS.md`. Full tables and files: `RESULTS_MIXED_LEAN.md`.
 

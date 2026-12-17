@@ -112,6 +112,32 @@ next to 8 decodes), long-prefill threshold 4096, prior buckets [4096, 8192], tok
 
 Files: `bench/final/ragged32Lc4096_f27dd9e_*`.
 
+Third ragged run, **mixed ragged C=4096 + first-seg flash** (ab44073): chunk bucket 4096 next to decodes,
+8192 batched tokens and long-prefill threshold 8192 (a lone prompt prefills whole; the scheduler fix in
+ab44073 allows a threshold above the chunk bucket), token buckets [1024, 2048, 4096, 8192],
+`prefill_first_segment_flash` on (a prompt with no cached prefix runs flash attention with no prior
+segment), prior buckets [4096, 8192].
+
+| conc | arm | TTFT p90 / p99 ms | TPOT p90 ms | ITL p90 / p99 ms | E2E p90 / p99 s | out tok/s | vs vanilla |
+|---|---|---|---|---|---|---|---|
+| 1 | 8192 budget, no first-seg flash | 1297.1 / 1297.3 | 9.30 | 9.44 / 11.71 | 10.81 / 10.81 | 94.7 | -2.5% |
+| 4 | 8192 budget, no first-seg flash | 1526.6 / 2670.4 | 14.12 | 12.87 / 15.24 | 15.68 / 16.37 | 271.2 | +2.3% |
+| 8 | 8192 budget, no first-seg flash | 1670.6 / 4555.0 | 20.61 | 17.54 / 221.09 | 22.42 / 25.18 | 376.2 | +7.6% |
+| 1 | + first-seg flash | 394.8 / 395.9 | 9.31 | 9.45 / 11.76 | 9.92 / 9.92 | 103.3 | +6.3% |
+| 4 | + first-seg flash | 1525.4 / 1810.7 | 14.14 | 12.88 / 15.28 | 15.03 / 15.50 | 272.9 | +3.0% |
+| 8 | + first-seg flash | 1310.1 / 3645.6 | 20.60 | 17.56 / 221.19 | 21.68 / 24.26 | 378.2 | +8.1% |
+
+- Beats vanilla tok/s at c1, c4 and c8, and TTFT p90, TPOT p90 and E2E p90 at every concurrency.
+  Worse: E2E p99 at c8 (24.26 vs 23.45 s, c4 about equal), ITL p99 at c8 (221 vs 22 ms: a decode token
+  in a step with a 4096-token chunk).
+- The c1 gap was the prefill graph, not chunking: every prefill graph carried a prior segment of at
+  least 4096, so a prompt with no cache paid for a masked 4096-token prior (lone 8192 prompt 1289 ms in
+  one step). With first-seg flash the same prompt takes 387 ms (4096: 186 ms).
+- Greedy text parity (same 16 prompts as vanilla, 128 tokens): 4 of 16 identical, first divergence at
+  tokens 7 to 91 on the others (C=1024 arm: 2 of 16). Text is coherent. Logprob comparison still needed.
+
+Files: `bench/final/ragged32Lc4096fs_ab44073_*`, `bench/final/ragged32Lc4096b8k_ab44073_*`.
+
 ## 1024 / 512
 
 | cell (ISL/OSL/conc) | arm | TTFT p50 / p90 / p99 ms | TPOT p90 ms | ITL p99 ms | ITL max ms | tok/s | tok/s vs vanilla |
