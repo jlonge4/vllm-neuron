@@ -245,11 +245,6 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                 term = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.tensor_scalar(dst=term, data=o_ps2, op0=nl.multiply, operand0=cf[0:P_ROWS, fo : fo + 1])
                 nisa.tensor_tensor(dst=acc, data1=acc, data2=term, op=nl.add)
-        if o4 is not None:
-            # Rows stored by the caller in one strided DMA.
-            nisa.tensor_copy(dst=o4[0:P_ROWS, s * D : (s + 1) * D], src=acc)
-            yield
-            continue
         o = nl.ndarray((P_ROWS, D), dtype=out_flat.dtype, buffer=nl.sbuf)
         nisa.tensor_copy(dst=o, src=acc)
         nisa.dma_copy(
@@ -418,6 +413,7 @@ def _chunk_n_steps(S, prior, C, qb):
 
 
 def _combine_folds(S, nact, W, D, m_all, l_all, oT_all, qidx, out_flat, o4=None):
+    direct = qidx is None
     """O = sum_f O_f exp(m_f - M) / sum_f l_f exp(m_f - M), rows scattered (one yield per sub-tile)."""
     for s in range(S):
         mx = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -445,12 +441,16 @@ def _combine_folds(S, nact, W, D, m_all, l_all, oT_all, qidx, out_flat, o4=None)
                 term = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.sbuf)
                 nisa.tensor_scalar(dst=term, data=o_ps2, op0=nl.multiply, operand0=cf[0:P_ROWS, f : f + 1])
                 nisa.tensor_tensor(dst=acc, data1=acc, data2=term, op=nl.add)
-        o = nl.ndarray((P_ROWS, D), dtype=out_flat.dtype, buffer=nl.sbuf)
-        nisa.tensor_copy(dst=o, src=acc)
-        nisa.dma_copy(
-            dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qidx[s], indirect_dim=0),
-            src=o,
-        )
+        if direct:
+            # Rows stored by the caller in one strided DMA.
+            nisa.tensor_copy(dst=o4[0:P_ROWS, s * D : (s + 1) * D], src=acc)
+        else:
+            o = nl.ndarray((P_ROWS, D), dtype=out_flat.dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=o, src=acc)
+            nisa.dma_copy(
+                dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qidx[s], indirect_dim=0),
+                src=o,
+            )
         yield
 
 
