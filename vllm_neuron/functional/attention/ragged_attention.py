@@ -45,10 +45,10 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
     position ``(fold * NBF + b) * block_size + t``.
 
     QK: a group's Q columns, zero elsewhere, against its K^T, accumulated over
-    the groups into one [128, fold keys] score tile per sub-tile. Softmax: two
-    passes over all folds (row max, then exp and row sum). PV: computed
-    transposed, ``O^T [D, S * 128]``, one matmul per (group, offset in block)
-    covering the group's columns in all sub-tiles.
+    the groups into one [128, fold keys] score tile per sub-tile. Softmax and
+    PV per fold (split-K), folds combined at the end. PV: computed transposed,
+    ``O^T [D, S * 128]``, one matmul per (group, offset in block) covering the
+    group's columns in all sub-tiles.
     """
     D = q_flat.shape[1]
     BS = k_blk.shape[1] // D
@@ -88,27 +88,17 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
     def blocks(g, fo):
         return ids[0:NBF, g * nfolds + fo : g * nfolds + fo + 1]
 
-    # Pass 1: masked scores of all folds, one [128, NK] tile per sub-tile.
-    s_all = [nl.ndarray((P_ROWS, NK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
-    def k_fold(g, fo):
-        bidx = blocks(g, fo)
-        kT = nl.ndarray((D, 1, BS, NBF), dtype=k_blk.dtype, buffer=nl.sbuf)
-        nisa.dma_transpose(
-            dst=kT,
-            src=k_blk.ap(
-                pattern=[[BS * D, NBF], [1, 1], [D, BS], [1, D]],
-                offset=0,
-                vector_offset=bidx.view(nl.uint32),
-                indirect_dim=0,
-            ),
-            axes=(3, 1, 2, 0),
-            dge_mode=nisa.dge_mode.swdge,
-        )
-        return kT.reshape((D, FK))
-
+    # Per fold: masked scores, fold max m_f, P_f = exp(S_f - m_f) with row sum
+    # l_f, and O^T_f = V_f^T P_f^T. Folds combine at the end (split-K):
+    # O = sum_f O_f * exp(m_f - M) / sum_f l_f * exp(m_f - M), M = max_f m_f.
+    m_all = [nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
+    l_all = [nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf) for _ in range(S)]
+    oT_all = nl.ndarray((D, nfolds * W), dtype=nl.float32, buffer=nl.sbuf)
+    TB = SC // P_ROWS  # P^T transposes per PSUM tile
     for fo in range(nfolds):
         # S > 1 only with G == 1: the one K^T fold serves every sub-tile.
         kT_shared = k_fold(0, fo) if G == 1 else None
+        p = []
         for s in range(S):
             s_ps = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.psum)
             for g in range(G):
@@ -124,38 +114,30 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
             nisa.tensor_scalar(dst=qrel, data=qp[s], op0=nl.subtract, operand0=float(fo * FK))
             bias = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_scalar(dst=bias, data=keypos, op0=nl.greater, operand0=qrel, op1=nl.multiply, operand1=NEG)
-            nisa.tensor_tensor(dst=s_all[s][0:P_ROWS, fo * FK : (fo + 1) * FK], data1=s_ps, data2=bias, op=nl.add)
+            sm = nl.ndarray((P_ROWS, FK), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=sm, data1=s_ps, data2=bias, op=nl.add)
+            nisa.tensor_reduce(dst=m_all[s][0:P_ROWS, fo : fo + 1], op=nl.maximum, data=sm, axis=(1,))
+            negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=negm, data=m_all[s][0:P_ROWS, fo : fo + 1], op0=nl.multiply, operand0=-1.0)
+            ps = nl.ndarray((P_ROWS, FK), dtype=v_blk.dtype, buffer=nl.sbuf)
+            nisa.activation_reduce(
+                dst=ps, op=nl.exp, data=sm, reduce_op=nl.add, reduce_res=l_all[s][0:P_ROWS, fo : fo + 1], bias=negm
+            )
+            p.append(ps)
 
-    # Pass 2: row max, exp and row sum over all folds.
-    p, l = [], []
-    for s in range(S):
-        mx = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_reduce(dst=mx, op=nl.maximum, data=s_all[s], axis=(1,))
-        negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=negm, data=mx, op0=nl.multiply, operand0=-1.0)
-        ps = nl.ndarray((P_ROWS, NK), dtype=v_blk.dtype, buffer=nl.sbuf)
-        ls = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.activation_reduce(dst=ps, op=nl.exp, data=s_all[s], reduce_op=nl.add, reduce_res=ls, bias=negm)
-        p.append(ps)
-        l.append(ls)
-
-    # PV, transposed: O^T[:, group cols] += V_g[:, t] contracted with P^T[:, t, group cols].
-    o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
-    for fo in range(nfolds):
         # pT column t * W + s * 128 + row: P^T of offset t, all sub-tiles side by side.
         pT = nl.ndarray((NBF, BS * W), dtype=v_blk.dtype, buffer=nl.sbuf)
-        # Transpose j = t * S + s lands at pT columns j * 128; TB transposes
-        # share one PSUM tile and one copy.
-        TB = SC // P_ROWS
         for j0 in range(0, BS * S, TB):
             pT_ps = nl.ndarray((NBF, TB * P_ROWS), dtype=v_blk.dtype, buffer=nl.psum)
             for jj in range(TB):
                 t, s = divmod(j0 + jj, S)
                 nisa.nc_transpose(
                     dst=pT_ps[0:NBF, jj * P_ROWS : (jj + 1) * P_ROWS],
-                    data=p[s][0:P_ROWS, fo * FK + t * NBF : fo * FK + (t + 1) * NBF],
+                    data=p[s][0:P_ROWS, t * NBF : (t + 1) * NBF],
                 )
             nisa.tensor_copy(dst=pT[0:NBF, j0 * P_ROWS : (j0 + TB) * P_ROWS], src=pT_ps)
+        # PV, transposed: O^T_f[:, group cols] = V_g[:, t] contracted with P^T[:, t, group cols].
+        o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
         for g in range(G):
             bidx = blocks(g, fo)
             v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
@@ -168,23 +150,43 @@ def _process_tile(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk
                     dst=o_ps[0:D, g * rw : (g + 1) * rw],
                     stationary=v_sb[0:NBF, t * D : (t + 1) * D],
                     moving=pT[0:NBF, t * W + g * rw : t * W + (g + 1) * rw],
-                    accumulate=(fo > 0 or t > 0),
+                    accumulate=(t > 0),
                 )
+        nisa.tensor_copy(dst=oT_all[0:D, fo * W : (fo + 1) * W], src=o_ps)
 
-    oT = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=oT, src=o_ps)
     for s in range(S):
-        o_ps2 = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.psum)
-        nisa.nc_transpose(dst=o_ps2, data=oT[0:D, s * P_ROWS : (s + 1) * P_ROWS])
+        # Fold weights c_f = exp(m_f - M) / L, L = sum_f l_f exp(m_f - M).
+        mx = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=mx, op=nl.maximum, data=m_all[s], axis=(1,))
+        negm = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=negm, data=mx, op0=nl.multiply, operand0=-1.0)
+        wf = nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=wf, op=nl.exp, data=m_all[s], bias=negm)
+        lw = nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=lw, data1=l_all[s], data2=wf, op=nl.multiply)
+        L = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_reduce(dst=L, op=nl.add, data=lw, axis=(1,))
         inv = nl.ndarray((P_ROWS, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.reciprocal(dst=inv, data=l[s])
+        nisa.reciprocal(dst=inv, data=L)
+        cf = nl.ndarray((P_ROWS, nfolds), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=cf, data=wf, op0=nl.multiply, operand0=inv)
+        acc = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.sbuf)
+        for fo in range(nfolds):
+            o_ps2 = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.psum)
+            c0 = fo * W + s * P_ROWS
+            nisa.nc_transpose(dst=o_ps2, data=oT_all[0:D, c0 : c0 + P_ROWS])
+            if fo == 0:
+                nisa.tensor_scalar(dst=acc, data=o_ps2, op0=nl.multiply, operand0=cf[0:P_ROWS, 0:1])
+            else:
+                term = nl.ndarray((P_ROWS, D), dtype=nl.float32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=term, data=o_ps2, op0=nl.multiply, operand0=cf[0:P_ROWS, fo : fo + 1])
+                nisa.tensor_tensor(dst=acc, data1=acc, data2=term, op=nl.add)
         o = nl.ndarray((P_ROWS, D), dtype=out_flat.dtype, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=o, data=o_ps2, op0=nl.multiply, operand0=inv)
+        nisa.tensor_copy(dst=o, src=acc)
         nisa.dma_copy(
             dst=out_flat.ap(pattern=[[D, P_ROWS], [1, D]], offset=0, vector_offset=qidx[s], indirect_dim=0),
             src=o,
         )
-
 
 @nki.jit
 def ragged_attention_kernel(
@@ -206,7 +208,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
