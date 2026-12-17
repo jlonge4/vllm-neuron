@@ -94,7 +94,7 @@ from .neuron_input_build import (
     build_swa_kernel_block_rows,
     compute_swa_num_blocks,
     gather_block_rows_raw,
-    split_mixed_rows,
+    split_mixed_chunk_rows,
 )
 from .neuron_request_state import (
     NO_LOGPROBS,
@@ -746,6 +746,15 @@ class NeuronModelRunnerV2:
             if self.mixed_chunk_buckets
             else []
         )
+        # The most prompts packed into one mixed step (mixed_pack_prompts).
+        # A mixed graph then has B + mixed_pack output rows.
+        self.mixed_pack: int = (
+            int(getattr(self.neuron_config, "mixed_pack_prompts", 1) or 1)
+            if self.mixed_chunk_buckets
+            else 1
+        )
+        # Packed mixed steps run so far (logged, for serving checks).
+        self.mixed_packed_steps: int = 0
         # The KV block sizes of the attention layers that the segmented NKI
         # kernel computes. Empty when the torch fallback computes each
         # segmented prefill. initialize_kv_cache sets the final value.
@@ -4003,6 +4012,7 @@ class NeuronModelRunnerV2:
                 runtime_prior_segment=self.runtime_prior_segment(
                     model_input.kv_segment_size
                 ),
+                packed_seq_start=model_input.mixed_packed_seq_start,
             )
         if model_input.is_prefill:
             max_query_len = model_input.padded_num_tokens
@@ -6989,8 +6999,11 @@ class NeuronModelRunnerV2:
                 "asynchronous scheduling is on."
             )
         if self.mixed_chunk_buckets:
-            chunk_row = split_mixed_rows(
-                num_computed, prefill_lens_active, padded_token_counts
+            chunk_row = split_mixed_chunk_rows(
+                num_computed,
+                prefill_lens_active,
+                padded_token_counts,
+                max_chunks=self.mixed_pack,
             )
             if chunk_row is not None:
                 return self._prepare_mixed_model_input(
@@ -7222,7 +7235,7 @@ class NeuronModelRunnerV2:
         query_lens: np.ndarray,
         prefill_lens_active: np.ndarray,
         padded_token_counts: np.ndarray,
-        chunk_row: int,
+        chunk_row: "int | tuple[int, ...]",
         num_forced: np.ndarray,
     ) -> NeuronModelInput:
         """Select the mixed bucket of one step and build its model input.
@@ -7248,13 +7261,24 @@ class NeuronModelRunnerV2:
             raise RuntimeError(
                 "A mixed step needs segmented prefill; kv_segment_size_buckets is unset."
             )
-        chunk_bucket = int(padded_token_counts[chunk_row])
+        chunk_rows = (chunk_row,) if np.ndim(chunk_row) == 0 else tuple(chunk_row)
+        chunk_bucket = int(padded_token_counts[chunk_rows[0]])
+        if any(int(padded_token_counts[r]) != chunk_bucket for r in chunk_rows):
+            raise RuntimeError(
+                "The packed chunks of a mixed step report different chunk buckets: "
+                f"{[int(padded_token_counts[r]) for r in chunk_rows]}"
+            )
         if chunk_bucket not in self.mixed_chunk_buckets:
             raise RuntimeError(
                 f"Mixed chunk width {chunk_bucket} is not a compiled mixed chunk "
                 f"bucket {self.mixed_chunk_buckets}."
             )
-        start = int(num_computed[chunk_row])
+        start = int(num_computed[chunk_rows[0]])
+        if len(chunk_rows) > 1 and any(int(num_computed[r]) for r in chunk_rows):
+            raise RuntimeError(
+                "A mixed chunk after a cached prefix shares its step with other "
+                "prompts; it must run alone."
+            )
         # Prefix flash attention masks the prefix by its length, so a start
         # inside a block is fine there.
         inside = (
@@ -7269,8 +7293,20 @@ class NeuronModelRunnerV2:
                 "would read the chunk from the wrong block."
             )
         decode_rows = np.array(
-            [r for r in range(idx_mapping_np.shape[0]) if r != chunk_row]
+            [r for r in range(idx_mapping_np.shape[0]) if r not in chunk_rows]
         )
+        if len(chunk_rows) > 1:
+            self.mixed_packed_steps += 1
+            if self.mixed_packed_steps == 1 or self.mixed_packed_steps % 256 == 0:
+                logger.info(
+                    "Mixed batching: %d packed steps so far (this one: %d prompts, "
+                    "%d tokens in chunk %d, %d decode rows)",
+                    self.mixed_packed_steps,
+                    len(chunk_rows),
+                    int(sum(int(query_lens[r]) for r in chunk_rows)),
+                    chunk_bucket,
+                    int(decode_rows.shape[0]),
+                )
         decode_bucket = self._select_bucket(
             int(decode_rows.shape[0]), self.mixed_decode_buckets, "mixed decode rows"
         )
@@ -7282,7 +7318,7 @@ class NeuronModelRunnerV2:
             num_computed=num_computed,
             query_lens=query_lens,
             prefill_lens_active=prefill_lens_active,
-            chunk_row=chunk_row,
+            chunk_row=chunk_rows,
             chunk_bucket=chunk_bucket,
             decode_bucket=decode_bucket,
             decode_ctx_bucket=decode_ctx_bucket,
@@ -7296,7 +7332,7 @@ class NeuronModelRunnerV2:
         num_computed: np.ndarray,
         query_lens: np.ndarray,
         prefill_lens_active: np.ndarray,
-        chunk_row: int,
+        chunk_row: "int | tuple[int, ...]",
         chunk_bucket: int,
         decode_bucket: int,
         decode_ctx_bucket: int | None,
@@ -7338,6 +7374,7 @@ class NeuronModelRunnerV2:
                 for g in range(len(self.block_sizes))
             ],
             max_model_len=self.max_model_len,
+            pack=self.mixed_pack,
         )
         chunk_kv_segment_size = self._mixed_chunk_kv_segment_size(
             int(host.cached_seq_len), segmented
@@ -7374,7 +7411,7 @@ class NeuronModelRunnerV2:
             num_active=int(np.asarray(idx_mapping_np).shape[0]),
             padded_num_tokens=chunk_bucket + decode_bucket,
             padded_num_reqs=decode_bucket,
-            padded_sample_rows=decode_bucket + 1,
+            padded_sample_rows=decode_bucket + self.mixed_pack,
             valid_rows=host.valid_rows,
             cached_seq_len=host.cached_seq_len,
             kv_segment_size=chunk_kv_segment_size,
@@ -7395,6 +7432,13 @@ class NeuronModelRunnerV2:
                 for g, m in enumerate(host.decode_slot_mappings)
             ),
             mixed_decode_row_to_slot=up(host.decode_row_to_slot, "decode_row_to_slot"),
+            # Every first-segment chunk of a packed graph takes the prompt
+            # starts (one prompt: all zero), so the graph always has them.
+            mixed_packed_seq_start=(
+                up(host.packed_seq_start, "packed_seq_start")
+                if host.packed_seq_start is not None and not chunk_kv_segment_size
+                else None
+            ),
         )
 
     def _mixed_chunk_kv_segment_size(

@@ -376,12 +376,30 @@ class NeuronScheduler(Scheduler):
             if self.mixed_batching
             else []
         )
+        # The most whole first-segment prompts packed into one mixed step
+        # (mixed_pack_prompts). 1 keeps one prefill chunk per step.
+        self.mixed_pack_prompts: int = (
+            cfg.mixed_pack_prompts if self.mixed_batching else 1
+        )
+        if (
+            self.mixed_pack_prompts > 1
+            and vllm_config.cache_config.enable_prefix_caching
+        ):
+            raise ValueError(
+                "mixed_pack_prompts > 1 needs prefix caching off: a packed prompt "
+                "is a first segment, and a prefix-cache hit gives it a cached "
+                "prefix."
+            )
+        # Set by schedule() for each step: a mixed step may pack prompts.
+        self._mixed_pack_open: bool = False
         if self.mixed_batching:
             logger.info(
                 "Mixed batching on: chunk buckets %s; a prompt that arrives while "
-                "decodes run is prefilled in chunks of up to %d tokens next to them.",
+                "decodes run is prefilled in chunks of up to %d tokens next to them; "
+                "up to %d prompts per mixed step.",
                 self.mixed_chunk_buckets,
                 self.mixed_chunk_buckets[-1],
+                self.mixed_pack_prompts,
             )
 
         # Pre-initialize metric labels so they appear at /metrics immediately
@@ -1626,8 +1644,14 @@ class NeuronScheduler(Scheduler):
         if self.has_prefill_in_running:
             return False
 
-        # Check prefill batch capacity (only 1 prefill at a time)
-        if len(self.waiting) >= self.max_prefills_per_batch:
+        # Check prefill batch capacity (only 1 prefill at a time, or up to
+        # mixed_pack_prompts packed next to running decodes)
+        if len(self.waiting) >= self._prefill_slots():
+            return False
+
+        # A packed step admits several prompts in this call: count the ones
+        # already admitted (none when one prompt is admitted at a time).
+        if len(self.running) + len(self.waiting) >= self.max_num_active_reqs:
             return False
 
         # The KV cache stopped the last prefill. Let the running requests free
@@ -1639,7 +1663,10 @@ class NeuronScheduler(Scheduler):
         # already saturate KV cache capacity at worst-case (max_model_len).
         # This is conservative — it doesn't account for prefix cache sharing
         # — but guarantees no decode-decode preemption.
-        if self._kv_in_use_for_admission() >= self._max_kv_concurrent:
+        if (
+            self._kv_in_use_for_admission() + len(self.waiting)
+            >= self._max_kv_concurrent
+        ):
             if not self._kv_exhaustion_warned:
                 logger.warning(
                     "Prefill deferred: %d requests already holding KV at the "
@@ -1857,12 +1884,13 @@ class NeuronScheduler(Scheduler):
         scheduler_output: "SchedulerOutput",
         req_num_computed: dict[str, int],
     ) -> bool:
-        """Report whether a step holds exactly one prefill chunk and some decodes.
+        """Report whether a step holds prefill chunks next to some decodes.
 
         Classify the rows as ``_apply_padding_and_log_stats`` does: a row is a
         prefill while its pre-step count is below its prefill end. Mixed
-        batching admits one prefill at a time (``can_schedule``), so a step
-        with two prefill rows is not a mixed step; the separation check then
+        batching admits one prefill at a time (``can_schedule``), or up to
+        ``mixed_pack_prompts`` whole prompts in a packed step, so a step with
+        more prefill rows is not a mixed step; the separation check then
         raises on it as before.
 
         Args:
@@ -1870,7 +1898,8 @@ class NeuronScheduler(Scheduler):
             req_num_computed: The pre-step computed count of each row.
 
         Returns:
-            True for one prefill row and at least one decode row.
+            True for 1 to ``mixed_pack_prompts`` prefill rows and at least
+            one decode row.
         """
         num_prefill = num_decode = 0
         for req_id in scheduler_output.num_scheduled_tokens:
@@ -1882,10 +1911,80 @@ class NeuronScheduler(Scheduler):
                 num_prefill += 1
             else:
                 num_decode += 1
-        return num_prefill == 1 and num_decode > 0
+        return 1 <= num_prefill <= self.mixed_pack_prompts and num_decode > 0
+
+    def _prefill_slots(self) -> int:
+        """Return how many prompts one step may start (``can_schedule``).
+
+        ``max_prefills_per_batch`` (1), or ``mixed_pack_prompts`` when this
+        step may pack prompts (``_mixed_pack_open``): the admitted prompts
+        then share one mixed step with the running decodes.
+        """
+        if self._mixed_pack_open:
+            return self.mixed_pack_prompts
+        return self.max_prefills_per_batch
+
+    def _open_mixed_pack(self, has_deferred: bool) -> bool:
+        """Return whether this step may pack several prompts.
+
+        Packing needs ``mixed_pack_prompts`` > 1, a running decode, no running
+        prefill continuation (a continuation chunk runs alone), and no
+        deferred or grammar waiter that the base could admit past
+        ``can_schedule``.
+
+        Args:
+            has_deferred: Whether a deferred or grammar waiter is visible.
+        """
+        return (
+            self.mixed_pack_prompts > 1
+            and not has_deferred
+            and not self.has_prefill_in_running
+            and self._mixed_chunk_cap() is not None
+        )
+
+    def _trim_mixed_pack(self) -> int | None:
+        """Keep the admitted prompts that pack whole; return their tokens.
+
+        ``can_schedule`` admitted up to ``mixed_pack_prompts`` waiters. Keep
+        the longest queue-order prefix of them where each is a first segment
+        (no computed token) and all fit whole in the chunk cap. Return the
+        rest to the front of the holdback queue, in order. One kept prompt
+        (or a first prompt that does not fit whole) is today's single chunk
+        path, and returns None: the step keeps the chunk cap budget, and the
+        prompt may be cut into chunks.
+
+        Returns:
+            The packed chunk tokens when two or more prompts are kept, else
+            None.
+        """
+        cap = self._mixed_chunk_cap()
+        if cap is None or len(self.waiting) <= 1:
+            return None
+        chunk_cap = cap[0]
+        kept: list[Request] = []
+        total = 0
+        for req in self.waiting:
+            remaining = req.num_tokens - req.num_computed_tokens
+            if req.num_computed_tokens or remaining <= 0 or total + remaining > chunk_cap:
+                break
+            kept.append(req)
+            total += remaining
+        if len(kept) <= 1:
+            kept = [self.waiting[0]]
+        rest = list(self.waiting)[len(kept) :]
+        if rest:
+            for _ in rest:
+                self.waiting.pop()
+            self.holdback_queue.extendleft(reversed(rest))
+        return total if len(kept) > 1 else None
 
     def _mixed_chunk_padded_count(
-        self, req_id: str, num_computed: int, num_tokens: int, prefill_end: int
+        self,
+        req_id: str,
+        num_computed: int,
+        num_tokens: int,
+        prefill_end: int,
+        chunk_total: int | None = None,
     ) -> int:
         """Return the padded width of the prefill chunk of a mixed step.
 
@@ -1899,10 +1998,11 @@ class NeuronScheduler(Scheduler):
                 chunk boundary falls inside a KV block.
         """
         largest = self.mixed_chunk_buckets[-1]
-        if num_tokens > largest:
+        chunk_total = num_tokens if chunk_total is None else chunk_total
+        if chunk_total > largest:
             raise RuntimeError(
-                f"Mixed step: prefill chunk of request {req_id} has {num_tokens} "
-                f"tokens, more than the largest mixed chunk bucket ({largest}). "
+                f"Mixed step: prefill chunk of request {req_id} makes {chunk_total} "
+                f"chunk tokens, more than the largest mixed chunk bucket ({largest}). "
                 "Set long_prefill_token_threshold to the largest mixed bucket."
             )
         end = num_computed + num_tokens
@@ -1915,7 +2015,7 @@ class NeuronScheduler(Scheduler):
                 f"{self.block_size}-token KV block. The segmented attention "
                 "kernel gives wrong output for a chunk that starts inside a block."
             )
-        return get_bucket_for_count(num_tokens, self.mixed_chunk_buckets)
+        return get_bucket_for_count(chunk_total, self.mixed_chunk_buckets)
 
     def _apply_padding_and_log_stats(
         self,
@@ -1923,7 +2023,9 @@ class NeuronScheduler(Scheduler):
     ) -> "SchedulerOutput":
         """Apply padding to scheduler output for the prefill request.
 
-        Since max_prefills_per_batch=1, there's at most one prefill request.
+        Since max_prefills_per_batch=1, there's at most one prefill request,
+        except in a packed mixed step (``mixed_pack_prompts``): its whole
+        first-segment prompts share one chunk bucket.
         We determine prefill status from SchedulerOutput data (which has
         pre-increment num_computed_tokens) rather than request state.
 
@@ -1969,8 +2071,27 @@ class NeuronScheduler(Scheduler):
             scheduler_output, req_num_computed
         )
         if mixed_step:
+            # Prefill rows of the step: every row before its prefill end. They
+            # share one chunk bucket, which holds their tokens back to back.
+            mixed_prefill_rows = {
+                req_id: n
+                for req_id, n in scheduler_output.num_scheduled_tokens.items()
+                if req_id in self.requests
+                and req_num_computed.get(req_id, self.requests[req_id].num_computed_tokens)
+                < self._prefill_end(self.requests[req_id])
+            }
+            mixed_chunk_total = sum(mixed_prefill_rows.values())
+            if len(mixed_prefill_rows) > 1 and any(
+                req_num_computed.get(r, self.requests[r].num_computed_tokens) > 0
+                for r in mixed_prefill_rows
+            ):
+                raise RuntimeError(
+                    "Mixed step: a chunk after a cached prefix shares the step with "
+                    f"other prompts ({sorted(mixed_prefill_rows)}). It must run alone."
+                )
+            mixed_padding_left = None
             mixed_decode_bucket = get_bucket_for_count(
-                len(scheduler_output.num_scheduled_tokens) - 1,
+                len(scheduler_output.num_scheduled_tokens) - len(mixed_prefill_rows),
                 self.mixed_decode_buckets,
             )
 
@@ -2021,14 +2142,25 @@ class NeuronScheduler(Scheduler):
 
                 prefill_count += 1
                 if mixed_step:
+                    # Every packed row reports the shared chunk bucket; the
+                    # padding counts once, on the first row.
                     padded_tokens = self._mixed_chunk_padded_count(
-                        req_id, num_computed, num_tokens, prefill_end
+                        req_id,
+                        num_computed,
+                        num_tokens,
+                        prefill_end,
+                        chunk_total=mixed_chunk_total,
                     )
                     bucket_name = mixed_bucket_name(padded_tokens, mixed_decode_bucket)
+                    if mixed_padding_left is None:
+                        mixed_padding_left = padded_tokens - mixed_chunk_total
+                        padding_added = mixed_padding_left
+                    else:
+                        padding_added = 0
                 else:
                     padded_tokens = self._calculate_padded_count(num_tokens)
                     bucket_name = f"prefill_s{padded_tokens}"
-                padding_added = padded_tokens - num_tokens
+                    padding_added = padded_tokens - num_tokens
 
                 # Store padded count separately
                 scheduler_output.num_scheduled_tokens_padded[req_id] = padded_tokens
@@ -2193,6 +2325,10 @@ class NeuronScheduler(Scheduler):
 
         # Step 2: Selectively restore based on can_schedule(). Skip a waiter that
         # only lacks a LoRA slot, so it does not block the waiters behind it.
+        # A packed mixed step (mixed_pack_prompts) admits several waiters.
+        self._mixed_pack_open = self._open_mixed_pack(
+            bool(so_waiters or deferred_passthrough or lora_blocked)
+        )
         while self.holdback_queue:
             req = self.holdback_queue[0]
             if not self.can_schedule(req):
@@ -2201,8 +2337,15 @@ class NeuronScheduler(Scheduler):
             self.holdback_queue.popleft()
             if self._fits_lora_slots(req, active_loras):
                 self.waiting.append(req)
+            elif self._mixed_pack_open:
+                # A packed step admits no LoRA-blocked waiter: keep the order.
+                self.holdback_queue.appendleft(req)
+                break
             else:
                 lora_blocked.append(req)
+        # Step 2.5: Keep the admitted prompts that pack whole in the chunk.
+        mixed_pack_tokens = self._trim_mixed_pack() if self._mixed_pack_open else None
+        self._mixed_pack_open = False
 
         # Step 3: Separate prefill/decode. Upstream can promote ready
         # structured-output grammar requests in this step.
@@ -2429,7 +2572,11 @@ class NeuronScheduler(Scheduler):
         mixed_chunk_cap = self._mixed_chunk_cap()
         if mixed_chunk_cap is not None:
             chunk_cap, num_decodes = mixed_chunk_cap
-            self.max_num_scheduled_tokens = chunk_cap + num_decodes
+            # A packed step's budget is its prompts' tokens, so the base gives
+            # each packed prompt all of its tokens and cuts none.
+            self.max_num_scheduled_tokens = (
+                chunk_cap if mixed_pack_tokens is None else mixed_pack_tokens
+            ) + num_decodes
             self.scheduler_config.long_prefill_token_threshold = chunk_cap
         self._failed_kv_allocation = None
         try:

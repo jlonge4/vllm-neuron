@@ -55,7 +55,7 @@ pytestmark = [
 
 WORLD_SIZE = 2
 BLOCK_SIZE = 32
-NUM_BLOCKS = 24
+NUM_BLOCKS = 40
 MAX_MODEL_LEN = 1024
 KV_SEGMENT = 512
 CHUNK = 128
@@ -412,3 +412,192 @@ def test_mixed_step_equals_prefill_plus_decode(tiny_checkpoint, case, variant, s
                 rtol=3e-2,
                 msg=lambda m, i=i, rank=rank: f"rank {rank} cache {i}: {m}",
             )
+
+
+# Packed first segments (mixed_pack_prompts > 1): three prompts share one
+# 1024-token chunk next to two decode rows (A and E).
+PACK_CHUNK = 1024
+PACK_LENS = [40, 300, 650]
+PACK_BLOCKS = [[3, 4], list(range(5, 15)), list(range(15, 36))]
+BLOCKS_E = [36, 37, 38]
+PROMPT_E = 64
+
+
+def _packed_mixed_step(prompts, decodes, with_decode=True):
+    """Inputs of a mixed step: [p0 | p1 | p2 | pad] (PACK_CHUNK) and 2 decode rows.
+
+    Each prompt is a first segment at positions 0..n-1 with its own KV slots.
+    ``packed_seq_start`` (each row's prompt start; pads their own row) makes
+    the chunk attention block-diagonal causal. ``decodes`` is a list of
+    ``(token, blocks, position)``; ``with_decode`` False pads both rows.
+    """
+    from vllm_neuron.vllm.worker.neuron_forward_adapter import (
+        build_mixed_attention_metadata,
+    )
+
+    num_decode_rows = 2
+    C = PACK_CHUNK
+    positions = torch.zeros(C + num_decode_rows, dtype=torch.int32)
+    input_ids = torch.zeros(C + num_decode_rows, dtype=torch.int32)
+    chunk_slots = torch.zeros(C, dtype=torch.int64)
+    seq_start = torch.arange(C, dtype=torch.int32)
+    sampling = []
+    off = 0
+    for tokens, blocks in zip(prompts, PACK_BLOCKS):
+        n = tokens.shape[0]
+        positions[off : off + n] = torch.arange(n)
+        input_ids[off : off + n] = tokens
+        chunk_slots[off : off + n] = torch.tensor(_slots(blocks, list(range(n))))
+        seq_start[off : off + n] = off
+        sampling.append(off + n - 1)
+        off += n
+    decode_slots = torch.zeros(num_decode_rows, dtype=torch.int64)
+    tables = [[], []]
+    if with_decode:
+        for d, (token, blocks, pos) in enumerate(decodes):
+            positions[C + d] = pos
+            input_ids[C + d] = token
+            decode_slots[d] = _slots(blocks, [pos])[0]
+            tables[d] = blocks
+    metadata = build_mixed_attention_metadata(
+        _groups(),
+        num_chunk_tokens=C,
+        chunk_block_tables=[_table([PACK_BLOCKS[0]])],
+        chunk_slot_mappings=[chunk_slots],
+        cached_seq_len=torch.tensor([[0]], dtype=torch.int32),
+        kv_segment_size=0,
+        decode_block_tables=[_table(tables)],
+        decode_slot_mappings=[decode_slots],
+        packed_seq_start=seq_start,
+    )
+    sampling_positions = torch.tensor(sampling + [C, C + 1])
+    return input_ids, positions, metadata, sampling_positions
+
+
+def _decode_rows_step(decodes):
+    """Inputs of one stock decode step of several rows ``(token, blocks, pos)``."""
+    from vllm_neuron.vllm.worker.neuron_forward_adapter import (
+        build_attention_metadata,
+    )
+
+    metadata = build_attention_metadata(
+        _groups(),
+        [_table([blocks for _, blocks, _ in decodes])],
+        torch.tensor(
+            [_slots(blocks, [pos])[0] for _, blocks, pos in decodes], dtype=torch.int64
+        ),
+        max_query_len=1,
+        decode_token_threshold=1,
+    )
+    return (
+        torch.tensor([t for t, _, _ in decodes], dtype=torch.int32),
+        torch.tensor([pos for _, _, pos in decodes], dtype=torch.int32),
+        metadata,
+        torch.arange(len(decodes)),
+    )
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "variant", ["split", "shared", "sp", "shared_sp", "live", "split_live"]
+)
+@pytest.mark.parametrize("shape", ["chunk_and_decode", "chunk_only"])
+def test_packed_mixed_step_equals_separate_prefills(tiny_checkpoint, variant, shape):
+    """Three first-segment prompts packed in one chunk equal three stock prefills.
+
+    Reference arm: each prompt as its own stock prefill step (flash attention),
+    then one stock decode step of A and E. Packed arm: one mixed step with the
+    three prompts (40, 300, 650 tokens) back to back in a 1024 chunk and the
+    two decode rows. The logits at each prompt's last token, both decode rows'
+    logits and every KV row match.
+    """
+    from vllm_neuron import envs
+    from vllm_neuron.utils.executor import MPExecutor
+
+    if not envs.VLLM_NEURON_CPU_MODE:
+        pytest.skip("runs the CPU fallback paths (VLLM_NEURON_CPU_MODE=1)")
+
+    torch.manual_seed(2)
+    tokens_a = torch.randint(1, 512, (PROMPT_A,), dtype=torch.int32)
+    tokens_e = torch.randint(1, 512, (PROMPT_E,), dtype=torch.int32)
+    prompts = [torch.randint(1, 512, (n,), dtype=torch.int32) for n in PACK_LENS]
+    decodes = [(77, BLOCKS_A, PROMPT_A), (91, BLOCKS_E, PROMPT_E)]
+    with_decode = shape == "chunk_and_decode"
+    executor = MPExecutor(
+        world_size=WORLD_SIZE,
+        model_load=partial(_Harness, tiny_checkpoint, variant),
+        device="cpu",
+    )
+    try:
+        _run(
+            executor, "run", *_prefill_step(tokens_a, BLOCKS_A, 0, PROMPT_A, 128, False)
+        )
+        _run(
+            executor, "run", *_prefill_step(tokens_e, BLOCKS_E, 0, PROMPT_E, 128, False)
+        )
+        _run(executor, "save")
+        ref = []
+        for tokens, blocks in zip(prompts, PACK_BLOCKS):
+            n = tokens.shape[0]
+            padded = -(-n // 128) * 128
+            ref.append(
+                _run(executor, "run", *_prefill_step(tokens, blocks, 0, n, padded, False))
+            )
+        if with_decode:
+            ref_decode = _run(executor, "run", *_decode_rows_step(decodes))
+        ref_caches = _run(executor, "caches")
+        _run(executor, "restore")
+        packed = _run(
+            executor, "run", *_packed_mixed_step(prompts, decodes, with_decode)
+        )
+        packed_caches = _run(executor, "caches")
+    finally:
+        executor.shutdown()
+
+    for rank in range(WORLD_SIZE):
+        assert torch.equal(packed[rank], packed[0]), f"rank {rank} logits differ"
+    for k in range(len(prompts)):
+        got, want = packed[0][k].float(), ref[k][0][0].float()
+        torch.testing.assert_close(got, want, atol=3e-2, rtol=3e-2)
+        assert int(got.argmax()) == int(want.argmax()), f"prompt {k} greedy token"
+    if with_decode:
+        for d in range(len(decodes)):
+            got = packed[0][len(prompts) + d].float()
+            want = ref_decode[0][d].float()
+            torch.testing.assert_close(got, want, atol=3e-2, rtol=3e-2)
+            assert int(got.argmax()) == int(want.argmax()), f"decode row {d}"
+    for rank in range(WORLD_SIZE):
+        for i, (r, p) in enumerate(zip(ref_caches[rank], packed_caches[rank])):
+            torch.testing.assert_close(
+                p[1:].float(),
+                r[1:].float(),
+                atol=3e-2,
+                rtol=3e-2,
+                msg=lambda m, i=i, rank=rank: f"rank {rank} cache {i}: {m}",
+            )
+
+
+def test_packed_attention_reference_matches_separate_sequences():
+    """The torch reference of the packed flash attention equals per-sequence attention."""
+    from vllm_neuron.functional.attention.attention_cte import _torch_attention_impl
+
+    torch.manual_seed(3)
+    lens, T, H, D = [5, 9, 3], 20, 2, 8
+    q = torch.randn(H, T, D)
+    k = torch.randn(H, D, T)
+    v = torch.randn(H, T, D)
+    lo = torch.arange(T, dtype=torch.float32)
+    hi = lo + 1
+    off = 0
+    for n in lens:
+        lo[off : off + n], hi[off : off + n] = off, off + n
+        off += n
+    bmin = lo.view(1, T, 1).expand(H, T, 1)
+    bmax = hi.view(1, T, 1).expand(H, T, 1)
+    out = _torch_attention_impl(q, k, v, 0.3, bound_min=bmin, bound_max=bmax)
+    off = 0
+    for n in lens:
+        sl = slice(off, off + n)
+        want = _torch_attention_impl(q[:, sl], k[:, :, sl], v[:, sl], 0.3)
+        torch.testing.assert_close(out[:, sl], want)
+        off += n

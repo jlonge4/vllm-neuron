@@ -146,6 +146,7 @@ def _mixed_model_input(kv_segment_size):
         kv_segment_size=kv_segment_size,
         block_tables=[torch.zeros(B, 64, dtype=torch.int32)],
         mixed_decode_slot_mappings=(torch.zeros(B, dtype=torch.int64),),
+        mixed_packed_seq_start=None,
     )
 
 
