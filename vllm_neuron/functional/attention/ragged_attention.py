@@ -162,8 +162,15 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
 
         o_ps = nl.ndarray((D, W), dtype=nl.float32, buffer=nl.psum)
         if G == 1:
-            # One KV group: per offset t, transpose P of all sub-tiles into one
-            # [NBF, W] P^T slice and run its PV matmul (no full P^T buffer).
+            # One KV group: P^T of each sub-tile by one SBUF->SBUF DMA transpose
+            # (as nkilib attention_cte does), then one PV matmul per offset t.
+            # pT column t * W + s * 128 + row.
+            pT = nl.ndarray((NBF, BS * W), dtype=v_blk.dtype, buffer=nl.sbuf)
+            for s in range(S):
+                nisa.dma_transpose(
+                    dst=pT.ap([[BS * W, NBF], [1, 1], [W, BS], [1, P_ROWS]], offset=s * P_ROWS),
+                    src=p[s].ap([[FK, P_ROWS], [1, 1], [NBF, BS], [1, NBF]], offset=0),
+                )
             bidx = blocks(0, fo)
             v_sb = nl.ndarray((NBF, BS * D), dtype=v_blk.dtype, buffer=nl.sbuf)
             nisa.dma_copy(
@@ -171,18 +178,10 @@ def _tile_steps(w, S, G, nfolds, NBF, q_flat, k_blk, v_blk, qrows, qpos, kvblk, 
                 src=v_blk.ap(pattern=[[BS * D, NBF], [1, BS * D]], offset=0, vector_offset=bidx, indirect_dim=0),
             )
             for t in range(BS):
-                pT_ps = nl.ndarray((NBF, W), dtype=v_blk.dtype, buffer=nl.psum)
-                for s in range(S):
-                    nisa.nc_transpose(
-                        dst=pT_ps[0:NBF, s * P_ROWS : (s + 1) * P_ROWS],
-                        data=p[s][0:P_ROWS, t * NBF : (t + 1) * NBF],
-                    )
-                pT_t = nl.ndarray((NBF, W), dtype=v_blk.dtype, buffer=nl.sbuf)
-                nisa.tensor_copy(dst=pT_t, src=pT_ps)
                 nisa.nc_matmul(
                     dst=o_ps,
                     stationary=v_sb[0:NBF, t * D : (t + 1) * D],
-                    moving=pT_t,
+                    moving=pT[0:NBF, t * W : (t + 1) * W],
                     accumulate=(t > 0),
                 )
                 yield
@@ -284,7 +283,7 @@ def ragged_attention_kernel(
     dec_folds: int,
     dec_nbf: int,
 ):
-    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, causal fold skip).
+    """Paged attention of all query rows of a mixed step (one ragged loop over tiles, split-K folds, interleaved streams, shared fold bias, causal fold skip, DMA-transposed chunk P).
 
     Args:
         q_flat: ``[R, D]`` query rows (scaled, RoPE applied), row ``t * Nh + h``;
