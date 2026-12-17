@@ -1,6 +1,23 @@
-# vLLM Neuron Plugin
+# Ragged mixed batching beats vanilla vllm-neuron (fork branch `mixed-fused-attn`)
 
-## Fork branch `mixed-fused-attn`: ragged mixed batching (work in progress)
+Llama-3.1-8B shapes (Hermes-3-Llama-3.1-8B), trn2.3xlarge, TP4 LNC2, bf16, 8192 in / 1024 out,
+max-num-seqs 8. Vanilla: unmodified vllm-neuron 0.32.0.1.3.0 image. Ragged: one NKI kernel attends the
+prompt chunk and all decode rows of a step; 4096-token chunks next to decodes, a lone prompt prefills
+whole with flash attention (`prefill_first_segment_flash`).
+
+| conc | arm | TTFT p90 ms | TPOT p90 ms | ITL p99 ms | E2E p90 / p99 s | out tok/s |
+|---|---|---|---|---|---|---|
+| 1 | vanilla | 423 | 9.90 | 12.3 | 10.55 / 10.55 | 97.1 |
+| 1 | ragged mixed | 395 | 9.31 | 11.8 | 9.92 / 9.92 | 103.3 (+6.3%) |
+| 4 | vanilla | 1589 | 14.70 | 15.9 | 15.46 / 15.46 | 265.0 |
+| 4 | ragged mixed | 1525 | 14.14 | 15.3 | 15.03 / 15.50 | 272.9 (+3.0%) |
+| 8 | vanilla | 3162 | 22.47 | 21.9 | 23.44 / 23.45 | 349.7 |
+| 8 | ragged mixed | 1310 | 20.60 | 221.2 | 21.68 / 24.26 | 378.2 (+8.1%) |
+
+Worse than vanilla at c8: ITL p99 (a decode token in a step with a 4096-token chunk) and E2E p99.
+Vanilla ran with a 4096-token budget; ragged with 8192.
+
+## All ragged runs so far
 
 GPU-style mixed batching: each step runs every running decode plus one prompt chunk, and one NKI kernel
 (`vllm_neuron/functional/attention/ragged_attention.py`) does the attention for the chunk rows and all
@@ -9,7 +26,7 @@ and `mixed_ragged_attention` in `neuron_config`.
 
 First proof of concept, Llama-3.1-8B shapes (Hermes-3-Llama-3.1-8B), trn2.3xlarge, TP4 LNC2, bf16,
 8192 in / 1024 out, max-num-seqs 8, 1024- or 4096-token chunks next to running decodes. "+ first-seg flash" adds an 8192-token budget (a lone prompt prefills in one step) and `prefill_first_segment_flash` (a prompt with no cache runs plain flash attention). Vanilla is the unmodified vllm-neuron 0.32.0.1.3.0
-image with the same token budget.
+image with a 4096-token budget.
 
 | conc | arm | TTFT p90 ms | TPOT p90 ms | ITL p99 ms | E2E p90 s | out tok/s |
 |---|---|---|---|---|---|---|
@@ -27,6 +44,8 @@ image with the same token budget.
 | 8 | ragged mixed C=4096 + first-seg flash | 1310 | 20.60 | 221.2 | 21.68 | 378.2 (+8.1%) |
 
 Kernel timings vs the split kernels: `TACTICS.md`. Full tables and files: `RESULTS_MIXED_LEAN.md`.
+
+# vLLM Neuron Plugin
 
 The vLLM Neuron plugin is the recommended serving solution for large language models on AWS Trainium. It extends [vLLM](https://docs.vllm.ai/) with a Neuron backend, providing the same vLLM APIs and configuration you are already familiar with.
 
