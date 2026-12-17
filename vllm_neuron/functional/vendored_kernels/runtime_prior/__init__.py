@@ -27,6 +27,30 @@ At 128 TF/s and 622 GB/s per rank:
 
 PE bound at every point; the static prior bucket instead pays the bucket's
 PE work (C=1024 at bucket 9216: 40.8 GFLOP, 319 us floor) at every prior.
+
+Changes from nkilib: ``token_rows`` (the paged cache row of each prior token,
+from ``paged_token_rows``) lets each 128-row V tile load as one row gather
+instead of one DMA per KV block. K keeps the nkilib block path; an indirect
+dma_transpose for K simulated correctly but measured slower on device.
+
+Measured on trn2, one LNC2 rank, median of 5, rel err <= 6.4e-3 against fp32
+(us; "static" is the masked static kernel, attention_cte, at the bucket):
+
+    C     P      runtime seg 2048  seg 4096  static exact  static 9216
+    1024  0           235              -          -           847
+    1024  4096        629            594        435           849
+    1024  8192       1007            958        754           845
+    4096  0           797              -          -          2952
+    4096  4096       1980           1895       1633          2951
+    4096  8192          -           2980       2746          2950
+
+The runtime kernel costs more per prior token than the static kernel, so it
+beats a static bucket only well below the bucket's length: against the 9216
+bucket the crossover is near P = 6000 at C = 1024 and P = 8000 at C = 4096.
+``prefill_runtime_prior_max`` keeps static buckets for priors above it.
+Limits: priors must be whole KV blocks, and stale cache values in the last,
+partly live segment must be finite (they are masked, and 0 * inf is NaN), as
+for the nkilib segmented kernel.
 """
 
 from .segmented_cte_rt import attention_segmented_cte as attention_runtime_prior_cte
