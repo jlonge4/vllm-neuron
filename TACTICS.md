@@ -421,3 +421,64 @@ Dropped. The remaining ideas there are keeping V tiles in the PE across the 8 qu
 
 2-layer decode step, 32 rows of about 8000 to 9000 tokens, C=4096 arm, live trace: 3574 us with `decode_live_kv_rows`, 3203 us without (-10%, about 185 us per layer).
 Mixed steps are within 2%. At 8192/1024 every row is long, so the per-row kernel saves almost no KV reads and pays its per-tile cost.
+
+## Ragged attention kernel (`ragged_attention.py`): device timings vs the split kernels
+
+One NKI kernel for all rows of a mixed step: chunk tiles (128 chunk tokens x the 4 q heads of one kv
+head) and decode tiles (32 decode items of 4 rows) in one ragged loop on both LNC2 cores. The split
+baseline (`sep`) is the two kernels the mixed step ran before: the vendored runtime-prior CTE for the
+chunk, then the TKG decode kernel, in the same probe.
+
+Method: one attention call per layer at per-rank shapes (8 q heads, 2 kv heads, D=128, block 32), B=32
+decode rows at 9216 context, timed on device (mean ms per call over 100 to 200 calls after warmup).
+Relative error vs an fp32 reference: ragged chunk 2.3e-3, decode 2.4e-3; sep chunk 3.3e-3, decode
+3.0e-3. Simulator gate: 43 shape cases (pairwise coverage of C, prior, B, context; runtime prior below
+the bucket; device-side tables), all passing for every kept change.
+
+### Current kernel (X, `e2b8bcf` and later) vs split
+
+| chunk C, prior P | ragged (ms) | split CTE + TKG (ms) | ragged vs split |
+|---|---|---|---|
+| C=1024, P=2048 | 0.860 | 1.429 | 40% faster |
+| C=2048, P=4096 | 1.622 | 2.045 | 21% faster |
+| C=4096, P=4096 | 3.216 | 3.073 | 5% slower |
+
+### Changes in order (ms per call; kept only if faster beyond the run-to-run spread)
+
+| change | C=1024 | C=2048 | C=4096 | kept |
+|---|---|---|---|---|
+| C: 32 decode items per tile, two-pass, O^T PV | 1.501 | | | yes |
+| D: GQA-shared chunk KV (4 q heads per tile) | 1.325 | | | yes |
+| E: one block-id load per tile | 1.191 | | | yes |
+| F: P^T stationary decode PV | 1.236 | | | no |
+| G: 4 transposes per PSUM copy | 1.183 | | | yes |
+| H: decode tiles first | 1.209 | | | no |
+| J: split-K per fold (no full-context score buffer) | 1.185 | | | yes |
+| K: chunk and decode streams interleaved | 1.047 | | 4.97 | yes |
+| L: scatters last | 1.058 | | | no |
+| M: causal variable folds | 1.153 | | 5.04 | no |
+| N: causal plan, mask in PSUM | 1.124 | | 5.35 | no |
+| O: one causal bias per fold, shared by the heads | 1.028 | | 4.62 | yes |
+| P: mask + max in scalar_tensor_tensor | | | | no (reduce is add-only, simulator fails) |
+| P': mask add on PE (identity matmul) | 1.036 | | 4.725 | no |
+| Q: fold skip, single pass on visible folds | 1.032 | | 4.487 | yes |
+| R: DMA-transposed chunk P (KV gathers on the same queue) | 1.138 | | 5.215 | no |
+| S: chunk KV loaded once per kv head in key order, 128-key causal tiles | 0.923 | | 3.427 | yes |
+| T: chunk Q load / output store as static strided DMAs | 0.833 | | 3.318 | yes |
+| U: chunk folds of 8 key tiles | 1.010 | | 3.438 | no |
+| V: chunk P^T by DMA transpose (all heads) | 0.982 | | 3.099 | no (alone) |
+| V2: DMA transpose for 2 of 4 heads | 0.941 | | 3.181 | no |
+| V3: DMA transpose on HWDGE | | | | no (HWDGE takes at most 16 source partitions) |
+| V4: DMA vs PE transpose chosen per shape (chunk P bytes vs decode KV bytes) | 0.853 | 1.681 | 3.13 | yes |
+| W: QK and row max per 512-key PSUM bank | 0.844 | 1.565 | 3.109 | yes |
+| X: runtime prior (static bucket), every key tile masked by range_select | 0.865 | 1.622 | 3.216 | yes (needed for serving) |
+
+X costs 2.5 to 3.5% against W. It makes the prior a runtime value under a static bucket, so one graph
+serves every prior up to the bucket; W baked the exact prior into the graph.
+
+Profile at C=4096 (W, per pcore, 3.09 ms): the Vector row max and the Scalar exp each sit at their
+per-element floor (about 0.82 ms); TE, Vector and Scalar are each about 50% busy, so the remaining
+gap is engine waits, not work.
+
+Next: runtime trip counts for the chunk and decode key-tile loops, so the prior and context buckets
+collapse and the mixed graph count drops to batch x chunk buckets.
