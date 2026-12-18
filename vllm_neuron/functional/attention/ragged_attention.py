@@ -546,22 +546,35 @@ def ragged_attention_kernel(
     nisa.iota(dst=keypos, pattern=[[1, bs], [bs, dec_nbf]], offset=0, channel_multiplier=0)
     # This core's work in two streams, decode and chunk, advanced in proportion
     # so decode KV DMA runs under chunk compute. Chunk tiles go to the core of
-    # their kv head, which loads that head's chunk KV once.
+    # their kv head, which loads that head's chunk KV once. With fewer kv heads
+    # than cores (TP8: one kv head per rank) every core loads the head's chunk
+    # KV and takes every other pair of 128-token q blocks (0, 3, 4, 7, ... and
+    # 1, 2, 5, 6, ...), which balances the causal work.
+    nkvh = n_chunk_tiles // nqb if nqb else 0
+    split_q = nkvh % num_shard != 0
+
+    def my_qbs(kvh):
+        if not split_q:
+            return list(range(nqb)) if kvh % num_shard == shard_id else []
+        r = 2 * num_shard
+        return [qb for qb in range(nqb) if min(qb % r, r - 1 - qb % r) == shard_id]
+
     # Chunk P^T by DMA transpose (SWDGE, the queue of the decode KV gathers)
     # when this core's chunk P bytes exceed its decode KV bytes; by PE otherwise.
-    kvh_core = -(-(n_chunk_tiles // nqb if nqb else 0) // num_shard)
-    p_bytes = kvh_core * chunk_heads * sum(
-        min(P_ROWS, chunk_len - qb * P_ROWS) * (chunk_prior + min((qb + 1) * P_ROWS, chunk_len)) for qb in range(nqb)
+    p_bytes = chunk_heads * sum(
+        min(P_ROWS, chunk_len - qb * P_ROWS) * (chunk_prior + min((qb + 1) * P_ROWS, chunk_len))
+        for kvh in range(nkvh) for qb in my_qbs(kvh)
     ) * 2
     dec_bytes = -(-n_dec_tiles // num_shard) * dec_groups * dec_folds * dec_nbf * bs * D * 2 * 2
     s_dma = chunk_heads if p_bytes > dec_bytes else 0
     streams = [[], []]
-    for kvh in range(n_chunk_tiles // nqb if nqb else 0):
-        if kvh % num_shard != shard_id:
+    for kvh in range(nkvh):
+        qbs = my_qbs(kvh)
+        if not qbs:
             continue
         kv = {}
         streams[0].append((_chunk_kv_steps(kvh * nqb, chunk_folds, chunk_nbf, k_blk, v_blk, chunk_kvrows, D, kv), chunk_folds))
-        for qb in range(nqb):
+        for qb in qbs:
             w = kvh * nqb + qb
             gen = _chunk_tile_steps(w, qb, chunk_heads, chunk_heads * k_cache.shape[1], chunk_prior, chunk_len, q_flat, chunk_qpos, kv, out_flat, zero, s_dma)
             streams[0].append((gen, _chunk_n_steps(chunk_heads, chunk_prior, chunk_len, qb)))

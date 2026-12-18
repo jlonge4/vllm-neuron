@@ -156,3 +156,19 @@ def test_ragged_attention_torch_tables(C, prior, B, ctx, bucket, monkeypatch):
         torch.tensor([[prior]]), torch.tensor(cbt).view(1, -1), torch.tensor(pos), torch.tensor(dbt), NH, NKV, 1.0,
     ).reshape(C + B, NH, D).numpy()
     assert rel(tref, ref) < 1e-3, rel(tref, ref)
+
+
+# TP8 per-rank heads (4 q heads, 1 kv head): fewer kv heads than LNC2 cores, so
+# both cores split the chunk's q blocks (C, prior, B, ctx).
+TP8_CASES = [(1024, 0, 7, 700), (300, 5, 33, 2048), (128, 1000, 1, 33), (100, 0, 0, 1), (1, 0, 32, 2048), (1024, 1000, 32, 2048)]
+
+
+@pytest.mark.parametrize("C,prior,B,ctx", TP8_CASES)
+def test_ragged_attention_simulated_tp8(C, prior, B, ctx, monkeypatch):
+    import sys
+
+    mod = sys.modules[__name__]
+    monkeypatch.setattr(mod, "NH", 4)
+    monkeypatch.setattr(mod, "NKV", 1)
+    monkeypatch.setattr(mod, "G", 4)
+    test_ragged_attention_simulated(C, prior, B, ctx, None, monkeypatch)
