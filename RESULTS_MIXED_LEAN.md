@@ -138,6 +138,36 @@ segment), prior buckets [4096, 8192].
 
 Files: `bench/final/ragged32Lc4096fs_ab44073_*`, `bench/final/ragged32Lc4096b8k_ab44073_*`.
 
+## 8192 / 1024, same config both arms, c1 to c64 (2026-12-17)
+
+trn2.3xlarge, public image 0.32.0.1.3.0, TP4 LNC2, bf16, max_model_len 9216, block 32. Both arms:
+**max-num-seqs 64**, 8192 batched tokens, KV cap fraction 0.42 (9495 blocks, about 33 full requests),
+batch buckets [1 ... 64]. `vllm bench serve` random 8192/1024 `--ignore-eos`, one discarded warm pass,
+then 8 x concurrency prompts. One server at a time.
+
+- **vanilla 0.32**: the image's own vllm-neuron, unmodified, token buckets [1024, 2048, 4096, 8192].
+- **ragged** (branch `mixed-fused-attn` e87a01a): `mixed_ragged_attention`, chunk bucket 4096,
+  long-prefill threshold 8192, decode folds capped at 3072 keys (fixes NCC_ILMM003 at B >= 48).
+
+| conc | vanilla tok/s | ragged tok/s | gain | TTFT p90 ms (van / rag) | TPOT p90 ms (van / rag) | ITL p99 ms (van / rag) |
+|---|---|---|---|---|---|---|
+| 1 | 97.2 | 103.3 | +6.2% | 402 / 396 | 9.91 / 9.31 | 12.3 / 12.3 |
+| 2 | 161.6 | 178.8 | +10.7% | 772 / 888 | 12.00 / 10.81 | 14.0 / 12.9 |
+| 4 | 266.1 | 272.7 | +2.5% | 1533 / 1525 | 14.65 / 14.15 | 15.9 / 15.4 |
+| 8 | 351.0 | 378.3 | +7.8% | 3116 / 1310 | 22.40 / 20.60 | 21.8 / 220.8 |
+| 16 | 609.0 | 609.3 | 0.0% | 5991 / 1570 | 25.54 / 25.21 | 22.0 / 286.6 |
+| 32 | 751.8 | 736.2 | -2.1% | 11691 / 3210 | 41.16 / 42.40 | 31.1 / 292.6 |
+| 64 | 752.0 | 737.8 | -1.9% | 55285 / 45179 | 41.15 / 42.58 | 31.8 / 290.5 |
+
+Median ITL (a plain decode step at that batch), vanilla / ragged: c16 20.03 / 18.76 ms, c32 29.97 /
+28.92 ms. Ragged's decode steps are faster, but each mixed step costs more than a separate prefill plus a
+decode step: about 8 ms per extra decode row in the mixed step against about 0.18 ms per row in the plain
+decode graph. That is why the gain ends at c16 (inferred from step times; profile pending).
+
+Files: `bench/final/s64vanilla_*`, `bench/final/s64ragged_*`, bucket counts
+`bench/final/s64ragged_e87a01a_buckets.txt`, chart `docs/images/ragged_vs_vanilla_c1-64.png`
+(`bench/final/plot_frontier.py`).
+
 ## 1024 / 512
 
 | cell (ISL/OSL/conc) | arm | TTFT p50 / p90 / p99 ms | TPOT p90 ms | ITL p99 ms | ITL max ms | tok/s | tok/s vs vanilla |
@@ -157,6 +187,9 @@ Files: `bench/final/ragged32Lc4096fs_ab44073_*`, `bench/final/ragged32Lc4096b8k_
 
 ## Readings
 
+- 8192/1024 at the same config (64 seqs, 8192 budget), ragged e87a01a vs vanilla: +6.2% (c1), +10.7% (c2),
+  +2.5% (c4), +7.8% (c8), 0.0% (c16), -2.1% (c32), -1.9% (c64) tok/s. TTFT p90 3.8x better at c16; ITL p99
+  about 290 ms vs 22 to 32 ms from c8 up.
 - 8192/1024, mixed C=4096 vs vanilla: +3.4% (c4), +11.0% (c8), +3.1% (c16), +1.4% (c32) tok/s. TTFT p50
   at c32 934 ms vs 6672 ms; max ITL about 250 ms vs 1.3 to 12.8 s. Against stock + D5b (same decode kernel,
   no mixing) it is -2.3%, -1.2%, -3.2%, -4.0%: the throughput gain over vanilla is the D5b kernel, and
