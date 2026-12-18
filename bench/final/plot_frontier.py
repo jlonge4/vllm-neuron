@@ -51,7 +51,8 @@ leg = ax.legend(loc="upper right", frameon=True, fontsize=13, facecolor="black",
                 borderpad=.8, handletextpad=.6)
 for t in leg.get_texts(): t.set_color(INK)
 fig.text(.075, .945, title, fontsize=26, weight="bold", color=INK)
-fig.text(.075, .905, "8,192 input tokens / 1,024 output tokens  ·  trn2 TP4 LNC2, bf16, 64 max seqs, 8192-token budget",
+import os
+fig.text(.075, .905, "8,192 input tokens / 1,024 output tokens  ·  trn2 TP" + os.environ.get("TP", "4") + " LNC2, bf16, 64 max seqs, 8192-token budget",
          fontsize=14, color=INK2)
 fig.text(.98, .02, "Source: vllm bench serve JSONs in bench/final/", ha="right", fontsize=11, color=INK2)
 fig.subplots_adjust(left=.09, right=.97, top=.86, bottom=.11)

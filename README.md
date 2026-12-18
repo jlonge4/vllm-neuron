@@ -5,32 +5,37 @@ every running decode plus one prompt chunk, and one NKI kernel does the attentio
 
 ## Results
 
-Hermes-3-Llama-3.1-8B on one trn2.3xlarge (TP4, LNC2, bf16), 8192 input and 1024 output tokens.
-Both versions use the same settings: 64 max sequences, 8192-token budget, same KV cache size.
-"Vanilla" is the unmodified vllm-neuron 0.32.0.1.3.0 image.
+Hermes-3-Llama-3.1-8B on a trn2.48xlarge, TP8 (two chips), LNC2, bf16, 8192 input and 1024 output tokens.
+Both versions use the same settings: 64 max sequences, 8192-token budget, the same KV cache
+(607,744 tokens, room for 66 full requests, so no run is limited by KV space). "Vanilla" is the
+unmodified vllm-neuron 0.32.0.1.3.0 image. Ragged is commit 570239c.
 
-![Node output vs interactivity, ragged vs vanilla](docs/images/ragged_vs_vanilla_c1-64.png)
+![Node output vs interactivity, ragged vs vanilla, TP8](docs/images/ragged_vs_vanilla_tp8_c1-64.png)
 
 | Concurrency | Vanilla tok/s | Ragged tok/s | Gain | TTFT p90 ms (vanilla / ragged) | TPOT p90 ms (vanilla / ragged) | ITL p99 ms (vanilla / ragged) |
 |---|---|---|---|---|---|---|
-| 1 | 97.2 | 103.3 | +6.2% | 402 / 396 | 9.91 / 9.31 | 12.3 / 12.3 |
-| 2 | 161.6 | 178.8 | +10.7% | 772 / 888 | 12.00 / 10.81 | 14.0 / 12.9 |
-| 4 | 266.1 | 272.7 | +2.5% | 1533 / 1525 | 14.65 / 14.15 | 15.9 / 15.4 |
-| 8 | 351.0 | 378.3 | +7.8% | 3116 / 1310 | 22.40 / 20.60 | 21.8 / 220.8 |
-| 16 | 609.0 | 609.3 | 0.0% | 5991 / 1570 | 25.54 / 25.21 | 22.0 / 286.6 |
-| 32 | 751.8 | 736.2 | -2.1% | 11691 / 3210 | 41.16 / 42.40 | 31.1 / 292.6 |
-| 64 | 752.0 | 737.8 | -1.9% | 55285 / 45179 | 41.15 / 42.58 | 31.8 / 290.5 |
+| 1 | 148.8 | 163.9 | +10.1% | 285 / 273 | 6.45 / 5.84 | 6.6 / 6.0 |
+| 2 | 249.0 | 279.0 | +12.1% | 531 / 616 | 7.77 / 6.91 | 7.7 / 6.7 |
+| 4 | 401.9 | 420.9 | +4.7% | 1020 / 1423 | 9.68 / 9.08 | 9.1 / 8.3 |
+| 8 | 619.2 | 624.5 | +0.9% | 2004 / 1077 | 12.65 / 12.42 | 11.2 / 154.8 |
+| 16 | 829.1 | 795.9 | -4.0% | 3728 / 1104 | 18.80 / 19.40 | 15.6 / 193.8 |
+| 32 | 1247.3 | 1160.5 | -7.0% | 7199 / 2255 | 24.71 / 26.76 | 18.2 / 196.0 |
+| 64 | 1429.6 | 1357.5 | -5.0% | 14316 / 4542 | 43.12 / 46.17 | 29.7 / 199.4 |
 
 What the numbers show:
 
-- **Throughput.** Ragged is faster up to 8 concurrent users, equal at 16, and about 2% slower at 32 and 64.
-- **Time to first token.** From 8 users up, ragged answers the first token 1.2x to 3.8x sooner,
-  because new prompts no longer wait for other prompts to finish prefilling.
-- **Worst-case token gap.** From 8 users up, ragged's p99 gap between tokens is about 290 ms, against
-  22 to 32 ms for vanilla. A decode token that shares a step with a 4096-token chunk waits for the
+- **Throughput.** Ragged is faster up to 8 concurrent users (+1% to +12%) and 4% to 7% slower from 16 up.
+- **Time to first token.** From 8 users up, ragged answers the first token 1.9x to 3.4x sooner,
+  because new prompts no longer wait for other prompts to finish prefilling. It is slower at 2 and 4 users.
+- **Worst-case token gap.** From 8 users up, ragged's p99 gap between tokens is 155 to 199 ms, against
+  11 to 30 ms for vanilla. A decode token that shares a step with a 4096-token chunk waits for the
   whole step. This is the main open problem.
-- **64 users.** Both versions hold about 33 requests at once because the KV cache is full, so 64 looks
-  like 32.
+- **Why it loses from 16 up.** Ragged's plain decode steps are faster (median ITL 17.38 vs 17.90 ms at
+  32 users), but it prefills each 8192-token prompt as two 4096-token mixed steps of about 195 ms each,
+  where vanilla prefills it in one step of about 270 ms. Once prompts arrive often, that extra prefill
+  time costs more than the decode savings.
+
+An earlier run on one chip (TP4) is in `RESULTS_MIXED_LEAN.md`; there the KV cache held only 33 requests.
 
 ## How to turn it on
 
@@ -40,9 +45,9 @@ The kernel is `vllm_neuron/functional/attention/ragged_attention.py`.
 
 ## Raw data
 
-- Benchmark JSONs from `vllm bench serve`: `bench/final/s64vanilla_*` and `bench/final/s64ragged_*`.
-- How often each compiled graph ran: `bench/final/s64ragged_e87a01a_buckets.txt`.
-- Redraw the chart: `python bench/final/plot_frontier.py OUT.png TITLE "label=glob" "label=glob"`.
+- Benchmark JSONs from `vllm bench serve`: `bench/final/s64tp8vanilla_*` and `bench/final/s64tp8ragged_*`
+  (TP8), `bench/final/s64vanilla_*` and `bench/final/s64ragged_*` (TP4).
+- Redraw the chart: `TP=8 python bench/final/plot_frontier.py OUT.png TITLE "label=glob" "label=glob"`.
 - Earlier runs and kernel notes: `RESULTS_MIXED_LEAN.md` and `TACTICS.md`.
 
 # vLLM Neuron Plugin

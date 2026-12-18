@@ -138,6 +138,33 @@ segment), prior buckets [4096, 8192].
 
 Files: `bench/final/ragged32Lc4096fs_ab44073_*`, `bench/final/ragged32Lc4096b8k_ab44073_*`.
 
+## 8192 / 1024, TP8, same config both arms, c1 to c64 (2026-12-18)
+
+trn2.48xlarge, public image 0.32.0.1.3.0, TP8 (two chips) LNC2, bf16, max_model_len 9216, block 32,
+max-num-seqs 64, 8192 batched tokens, KV cap fraction 0.42: 607,744 tokens (66 full requests) in both
+arms, so no cell is KV bound. Ragged is 570239c: at TP8 each rank has one kv head, and both LNC2 cores
+now split the chunk's q blocks (kernel 3.11 -> 1.76 ms at C=4096, prior 4096, B=8). Coherence checked
+before the bench: 8 greedy chat prompts, 2 of them ~7800-token documents chunked next to decodes, all
+answers correct.
+
+| conc | vanilla tok/s | ragged tok/s | gain | TTFT p90 ms (van / rag) | TPOT p90 ms (van / rag) | ITL p99 ms (van / rag) |
+|---|---|---|---|---|---|---|
+| 1 | 148.8 | 163.9 | +10.1% | 285 / 273 | 6.45 / 5.84 | 6.6 / 6.0 |
+| 2 | 249.0 | 279.0 | +12.1% | 531 / 616 | 7.77 / 6.91 | 7.7 / 6.7 |
+| 4 | 401.9 | 420.9 | +4.7% | 1020 / 1423 | 9.68 / 9.08 | 9.1 / 8.3 |
+| 8 | 619.2 | 624.5 | +0.9% | 2004 / 1077 | 12.65 / 12.42 | 11.2 / 154.8 |
+| 16 | 829.1 | 795.9 | -4.0% | 3728 / 1104 | 18.80 / 19.40 | 15.6 / 193.8 |
+| 32 | 1247.3 | 1160.5 | -7.0% | 7199 / 2255 | 24.71 / 26.76 | 18.2 / 196.0 |
+| 64 | 1429.6 | 1357.5 | -5.0% | 14316 / 4542 | 43.12 / 46.17 | 29.7 / 199.4 |
+
+Live system trace of the ragged server (rank 0, decode graphs only; the 524,288-event buffer filled
+before any mixed step): decode step device time 10.13 / 14.96 / 17.38 / 27.89 ms at B = 8 / 16 / 32 / 64,
+equal to the bench median ITL. The mixed step (ITL p99) is 155 to 199 ms and nearly flat in B. Vanilla
+prefills an 8192 prompt in one ~270 ms step; ragged spends two ~195 ms mixed steps on it.
+
+Files: `bench/final/s64tp8vanilla_*`, `bench/final/s64tp8ragged_*`, chart
+`docs/images/ragged_vs_vanilla_tp8_c1-64.png`.
+
 ## 8192 / 1024, same config both arms, c1 to c64 (2026-12-17)
 
 trn2.3xlarge, public image 0.32.0.1.3.0, TP4 LNC2, bf16, max_model_len 9216, block 32. Both arms:
@@ -187,6 +214,9 @@ Files: `bench/final/s64vanilla_*`, `bench/final/s64ragged_*`, bucket counts
 
 ## Readings
 
+- 8192/1024 at TP8 (not KV bound), ragged 570239c vs vanilla: +10.1%, +12.1%, +4.7%, +0.9% (c1 to c8),
+  -4.0%, -7.0%, -5.0% (c16, c32, c64) tok/s. The loss comes from prefilling each prompt as two 4096-token
+  mixed steps (~390 ms) instead of one 8192-token step (~270 ms).
 - 8192/1024 at the same config (64 seqs, 8192 budget), ragged e87a01a vs vanilla: +6.2% (c1), +10.7% (c2),
   +2.5% (c4), +7.8% (c8), 0.0% (c16), -2.1% (c32), -1.9% (c64) tok/s. TTFT p90 3.8x better at c16; ITL p99
   about 290 ms vs 22 to 32 ms from c8 up.
