@@ -165,6 +165,37 @@ prefills an 8192 prompt in one ~270 ms step; ragged spends two ~195 ms mixed ste
 Files: `bench/final/s64tp8vanilla_*`, `bench/final/s64tp8ragged_*`, chart
 `docs/images/ragged_vs_vanilla_tp8_c1-64.png`.
 
+## 8192 / 1024, TP8, 8192-token chunk variant, c1 to c64 (2026-12-18, not kept)
+
+Same box type, image, TP8 LNC2 config, KV cap and kernel (570239c) as the TP8 section above. Only the
+chunk changes: largest mixed chunk 8192 (long_prefill_token_threshold 8192, max_num_batched_tokens
+8320, batched-token buckets 1024 / 2048 / 4096 / 8192 / 8320), so one mixed step carries a whole
+8192 prompt. Coherence: the same 8 greedy prompts give the same outputs as the 4096-chunk run.
+1,016 requests, 0 failed. Vanilla column is the TP8 vanilla run above.
+
+| conc | vanilla tok/s | ragged c8192 tok/s | gain | TTFT p90 ms (van / rag) | TPOT p90 ms (van / rag) | ITL p99 ms (van / rag) |
+|---|---|---|---|---|---|---|
+| 1 | 148.8 | 164.8 | +10.7% | 285 / 275 | 6.45 / 5.81 | 6.6 / 5.9 |
+| 2 | 249.0 | 281.4 | +13.0% | 531 / 588 | 7.77 / 6.85 | 7.7 / 6.7 |
+| 4 | 401.9 | 433.0 | +7.7% | 1020 / 1214 | 9.68 / 8.98 | 9.1 / 8.3 |
+| 8 | 619.2 | 636.5 | +2.8% | 2004 / 1609 | 12.65 / 12.22 | 11.2 / 10.4 |
+| 16 | 829.1 | 809.7 | -2.3% | 3728 / 1288 | 18.80 / 19.11 | 15.6 / 318.6 |
+| 32 | 1247.3 | 1188.9 | -4.7% | 7199 / 2057 | 24.71 / 25.92 | 18.2 / 320.3 |
+| 64 | 1429.6 | 1365.5 | -4.5% | 14316 / 4129 | 43.12 / 45.82 | 29.7 / 330.1 |
+
+Result: throughput is higher than the 4096 chunk at every concurrency, but still below vanilla from
+c16 up, and the mixed step grows from ~195 ms to ~320 ms (ITL p99). Vanilla's prefill_s8192 step is
+~270 ms, so a c8192 mixed step costs ~50 ms more than the prefill it replaces, and the one decode
+token it adds per sequence is worth ~17 ms of decode time. Kernel probe on the box, TP8 head shapes:
+chunk 8192 with no prior, B=32 decodes is 2.34 ms per layer (~75 ms per step over 32 layers); the
+causal FLOP floor is ~0.46 ms, so the chunk tiles run at ~20% of TE peak. Next lever: chunk-tile
+speed inside the same ragged kernel. The flash kernel time inside prefill_s8192 is not measured yet.
+
+Graph counts (x8 ranks): mixed_c8192_b2 / b4 / b8 / b16 / b32 / b64 = 360 / 496 / 416 / 1264 / 2288 /
+4080, prefill_s8192 280.
+
+Files: `bench/final/s64tp8c8k_570239c_tp8lnc2_*`.
+
 ## 8192 / 1024, same config both arms, c1 to c64 (2026-12-17)
 
 trn2.3xlarge, public image 0.32.0.1.3.0, TP4 LNC2, bf16, max_model_len 9216, block 32. Both arms:
