@@ -36,6 +36,7 @@ MAX_NBF = 128  # KV blocks per fold at most (one block per partition)
 SC = 512  # score columns per QK matmul (one PSUM bank of fp32)
 P_ROWS = 128  # query rows per tile
 DEC_FOLD_KEYS = 3072  # keys per decode fold at most (fp32 scores fit 12 KB of PSUM, like KT_MAX)
+DEC_KEY_COST = 10  # chunk (row, key) pairs per decode-tile (row, key) pair, for the core split (profile, TP8 C=8192)
 
 
 def dec_max_nbf(block_size):
@@ -548,16 +549,29 @@ def ragged_attention_kernel(
     # so decode KV DMA runs under chunk compute. Chunk tiles go to the core of
     # their kv head, which loads that head's chunk KV once. With fewer kv heads
     # than cores (TP8: one kv head per rank) every core loads the head's chunk
-    # KV and takes every other pair of 128-token q blocks (0, 3, 4, 7, ... and
-    # 1, 2, 5, 6, ...), which balances the causal work.
+    # KV and the q blocks are split so the cores' work (chunk plus decode) is equal.
     nkvh = n_chunk_tiles // nqb if nqb else 0
     split_q = nkvh % num_shard != 0
+
+    # Split q blocks: the longest first, each to the core with the least work,
+    # a core's decode tiles counted as starting work (a decode key costs about
+    # DEC_KEY_COST chunk key rows, measured on trn2). Static, so every core
+    # computes the same plan.
+    owner = {}
+    if split_q:
+        load = [DEC_KEY_COST * P_ROWS * dec_folds * dec_nbf * bs * len(range(c, n_dec_tiles, num_shard))
+                for c in range(num_shard)]
+        cost = {qb: min(P_ROWS, chunk_len - qb * P_ROWS) * (chunk_prior + min((qb + 1) * P_ROWS, chunk_len))
+                for qb in range(nqb)}
+        for qb in sorted(range(nqb), key=lambda qb: (-cost[qb], qb)):
+            c = min(range(num_shard), key=lambda c: (load[c], c))
+            owner[qb] = c
+            load[c] += cost[qb] * chunk_heads
 
     def my_qbs(kvh):
         if not split_q:
             return list(range(nqb)) if kvh % num_shard == shard_id else []
-        r = 2 * num_shard
-        return [qb for qb in range(nqb) if min(qb % r, r - 1 - qb % r) == shard_id]
+        return [qb for qb in range(nqb) if owner[qb] == shard_id]
 
     # Chunk P^T by DMA transpose (SWDGE, the queue of the decode KV gathers)
     # when this core's chunk P bytes exceed its decode KV bytes; by PE otherwise.
