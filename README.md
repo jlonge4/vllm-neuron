@@ -1,14 +1,17 @@
-# Ragged mixed batching vs vanilla vllm-neuron (fork branch `mixed-fused-attn`)
+# Ragged mixed batching for vllm-neuron
 
-Hermes-3-Llama-3.1-8B, trn2.3xlarge, TP4 LNC2, bf16, 8192 in / 1024 out. Both arms use the same
-config: max-num-seqs 64, 8192-token budget, the same KV cache (9495 blocks of 32). Vanilla is the
-unmodified vllm-neuron 0.32.0.1.3.0 image. Ragged (e87a01a) runs every decode plus one prompt chunk
-per step, and one NKI kernel does the attention for the chunk and all decode rows; 4096-token chunks
-next to decodes, a lone prompt prefills whole.
+This fork branch (`mixed-fused-attn`) adds GPU-style mixed batching to vllm-neuron. Each step runs
+every running decode plus one prompt chunk, and one NKI kernel does the attention for all of them.
 
-![ragged vs vanilla, node output vs interactivity](docs/images/ragged_vs_vanilla_c1-64.png)
+## Results
 
-| conc | vanilla tok/s | ragged tok/s | gain | TTFT p90 ms (van / rag) | TPOT p90 ms (van / rag) | ITL p99 ms (van / rag) |
+Hermes-3-Llama-3.1-8B on one trn2.3xlarge (TP4, LNC2, bf16), 8192 input and 1024 output tokens.
+Both versions use the same settings: 64 max sequences, 8192-token budget, same KV cache size.
+"Vanilla" is the unmodified vllm-neuron 0.32.0.1.3.0 image.
+
+![Node output vs interactivity, ragged vs vanilla](docs/images/ragged_vs_vanilla_c1-64.png)
+
+| Concurrency | Vanilla tok/s | Ragged tok/s | Gain | TTFT p90 ms (vanilla / ragged) | TPOT p90 ms (vanilla / ragged) | ITL p99 ms (vanilla / ragged) |
 |---|---|---|---|---|---|---|
 | 1 | 97.2 | 103.3 | +6.2% | 402 / 396 | 9.91 / 9.31 | 12.3 / 12.3 |
 | 2 | 161.6 | 178.8 | +10.7% | 772 / 888 | 12.00 / 10.81 | 14.0 / 12.9 |
@@ -18,43 +21,29 @@ next to decodes, a lone prompt prefills whole.
 | 32 | 751.8 | 736.2 | -2.1% | 11691 / 3210 | 41.16 / 42.40 | 31.1 / 292.6 |
 | 64 | 752.0 | 737.8 | -1.9% | 55285 / 45179 | 41.15 / 42.58 | 31.8 / 290.5 |
 
-- Throughput: ragged wins c1 to c8 (+2.5% to +10.7%), ties at c16, and loses about 2% at c32 and c64.
-- TTFT p90: ragged is better from c8 up (3.8x at c16, 1.2x at c64). It is worse at c2.
-- ITL p99: ragged is about 10x worse from c8 up. A decode that shares a step with a 4096-token chunk
-  waits for that whole step.
-- c64: both arms hold about 33 running requests because the KV cache is full, so c64 matches c32.
+What the numbers show:
 
-Raw `vllm bench serve` JSONs: `bench/final/s64vanilla_*` and `bench/final/s64ragged_*`; graph
-execution counts per bucket: `bench/final/s64ragged_e87a01a_buckets.txt`. Redraw the chart with
-`python bench/final/plot_frontier.py OUT.png TITLE "label=glob" "label=glob"`.
+- **Throughput.** Ragged is faster up to 8 concurrent users, equal at 16, and about 2% slower at 32 and 64.
+- **Time to first token.** From 8 users up, ragged answers the first token 1.2x to 3.8x sooner,
+  because new prompts no longer wait for other prompts to finish prefilling.
+- **Worst-case token gap.** From 8 users up, ragged's p99 gap between tokens is about 290 ms, against
+  22 to 32 ms for vanilla. A decode token that shares a step with a 4096-token chunk waits for the
+  whole step. This is the main open problem.
+- **64 users.** Both versions hold about 33 requests at once because the KV cache is full, so 64 looks
+  like 32.
 
-## All ragged runs so far
+## How to turn it on
 
-GPU-style mixed batching: each step runs every running decode plus one prompt chunk, and one NKI kernel
-(`vllm_neuron/functional/attention/ragged_attention.py`) does the attention for the chunk rows and all
-decode rows in one loop. Enable with `mixed_batching`, `mixed_shared_projections`, `prefill_prefix_flash`
-and `mixed_ragged_attention` in `neuron_config`.
+Set these in `neuron_config`: `mixed_batching`, `mixed_shared_projections`, `prefill_prefix_flash`,
+`prefill_first_segment_flash` and `mixed_ragged_attention`, with `mixed_chunk_buckets: [4096]`.
+The kernel is `vllm_neuron/functional/attention/ragged_attention.py`.
 
-First proof of concept, Llama-3.1-8B shapes (Hermes-3-Llama-3.1-8B), trn2.3xlarge, TP4 LNC2, bf16,
-8192 in / 1024 out, max-num-seqs 8, 1024- or 4096-token chunks next to running decodes. "+ first-seg flash" adds an 8192-token budget (a lone prompt prefills in one step) and `prefill_first_segment_flash` (a prompt with no cache runs plain flash attention). Vanilla is the unmodified vllm-neuron 0.32.0.1.3.0
-image with a 4096-token budget.
+## Raw data
 
-| conc | arm | TTFT p90 ms | TPOT p90 ms | ITL p99 ms | E2E p90 s | out tok/s |
-|---|---|---|---|---|---|---|
-| 1 | vanilla | 423 | 9.90 | 12.3 | 10.55 | 97.1 |
-| 1 | ragged mixed C=1024 | 1291 | 9.33 | 11.8 | 10.83 | 94.6 (-2.6%) |
-| 1 | ragged mixed C=4096 | 1359 | 9.31 | 11.7 | 10.88 | 94.1 (-3.1%) |
-| 1 | ragged mixed C=4096 + first-seg flash | 395 | 9.31 | 11.8 | 9.92 | 103.3 (+6.3%) |
-| 4 | vanilla | 1589 | 14.70 | 15.9 | 15.46 | 265.0 |
-| 4 | ragged mixed C=1024 | 1279 | 14.59 | 97.6 | 16.18 | 259.1 (-2.2%) |
-| 4 | ragged mixed C=4096 | 1527 | 14.14 | 15.2 | 15.78 | 270.7 (+2.1%) |
-| 4 | ragged mixed C=4096 + first-seg flash | 1525 | 14.14 | 15.3 | 15.03 | 272.9 (+3.0%) |
-| 8 | vanilla | 3162 | 22.47 | 21.9 | 23.44 | 349.7 |
-| 8 | ragged mixed C=1024 | 1804 | 21.43 | 99.7 | 23.54 | 358.0 (+2.4%) |
-| 8 | ragged mixed C=4096 | 1719 | 20.61 | 220.9 | 22.47 | 376.0 (+7.5%) |
-| 8 | ragged mixed C=4096 + first-seg flash | 1310 | 20.60 | 221.2 | 21.68 | 378.2 (+8.1%) |
-
-Kernel timings vs the split kernels: `TACTICS.md`. Full tables and files: `RESULTS_MIXED_LEAN.md`.
+- Benchmark JSONs from `vllm bench serve`: `bench/final/s64vanilla_*` and `bench/final/s64ragged_*`.
+- How often each compiled graph ran: `bench/final/s64ragged_e87a01a_buckets.txt`.
+- Redraw the chart: `python bench/final/plot_frontier.py OUT.png TITLE "label=glob" "label=glob"`.
+- Earlier runs and kernel notes: `RESULTS_MIXED_LEAN.md` and `TACTICS.md`.
 
 # vLLM Neuron Plugin
 
