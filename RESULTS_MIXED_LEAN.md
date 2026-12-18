@@ -273,3 +273,33 @@ Files: `bench/final/s64vanilla_*`, `bench/final/s64ragged_*`, bucket counts
   context is 8192 to 9216 tokens, so the bound on its gain is small.
 - 1024/512: mixed C=1024 beats vanilla by 7 to 15% tok/s and cuts max ITL from 0.8 to 2.1 s to 62 ms.
   Against stock + D5b it is +3.0% (c16), -1.4% (c32), +6.5% (c64), +7.1% (c128).
+
+## Ragged kernel at TP8: the two cores balanced (2026-12-18, branch ragged-core-balance)
+
+Profile of 570239c at chunk 8192, no prior, TP8 shapes: core 0 ran 2139 us, core 1 1823 us. The
+difference is the decode tile: one tile (up to 32 decodes, padded to the context bucket) runs on core
+0, while the chunk q blocks were split evenly, so core 1 waited ~300 us. Within each core, DMA was
+hidden under compute (some compute engine busy 90 to 100% of the time after the first tenth).
+Change: q blocks go longest first to the core with the least work, a core's decode tiles counted as
+starting work (DEC_KEY_COST = 10 chunk (row, key) pairs per decode (row, key) pair, from the profile).
+
+Kernel time per call, device probe on trn2, TP8 head shapes (4 q heads, 1 kv head), same box and
+inputs both arms, error vs fp32 reference identical:
+
+| chunk | prior | decodes | context | 570239c ms | balanced ms | change |
+|---|---|---|---|---|---|---|
+| 8192 | 0 | 1 | 9216 | 2.343 | 2.181 | -6.9% |
+| 8192 | 0 | 32 | 9216 | 2.339 | 2.187 | -6.5% |
+| 4096 | 0 | 32 | 9216 | 1.018 | 0.898 | -11.8% |
+| 4096 | 4096 | 8 | 9216 | 1.756 | 1.626 | -7.4% |
+| 4096 | 4096 | 64 | 9216 | 1.867 | 1.877 | +0.5% (two decode tiles, already even) |
+| 1024 | 0 | 32 | 2048 | 0.284 | 0.254 | -10.6% |
+
+Tried and not kept (same probe, chunk 8192, 32 decodes): chunk P^T by DMA transpose for all 4 heads
+2.51 ms, for 2 heads 2.32 ms (engine work drops, but the kernel becomes wait-bound); smaller chunk
+folds of 8 / 12 / 16 key tiles 2.42 to 2.81 ms. Reference: nkilib attention_cte (the vanilla prefill
+kernel) takes 1.21 ms at chunk 8192 with no decodes; the remaining gap is its diagonal-only masking
+and its pipelined tile schedule.
+
+Simulator: 49 kernel tests pass. Serving coherence (TP8, 8192 chunk, same 8 greedy prompts): same
+answers as 570239c. No serving bench yet on this branch.
